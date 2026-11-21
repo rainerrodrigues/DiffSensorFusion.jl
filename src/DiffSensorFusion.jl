@@ -1,0 +1,46 @@
+"""
+    DiffSensorFusion
+
+Differentiable Extended Kalman Filter (dEKF) for hybrid physics + neural sensor fusion.
+Known kinematics are augmented with learnable Lux residual networks, and the noise
+covariances Q and R are learned through a Cholesky parameterisation. Training is
+end-to-end through the whole filter with Zygote (outer, reverse mode) and ForwardDiff
+(inner Jacobians), using Lux's nested-AD support.
+"""
+module DiffSensorFusion
+
+using LinearAlgebra
+using Random
+using Statistics
+using Lux
+using ComponentArrays
+using ForwardDiff
+using Zygote
+using NNlib
+using NNlib: softplus
+using StaticArrays
+using ChainRulesCore
+using ChainRulesCore: NoTangent, AbstractZero, ProjectTo, unthunk
+using Optimization
+using OptimizationOptimisers
+using Optimisers: OptimiserChain, ClipNorm, Adam
+
+include("covariance.jl")
+include("jacobians.jl")
+include("models.jl")
+include("mlp_jacobian.jl")
+include("ekf.jl")
+include("train.jl")
+include("synthetic.jl")
+
+export n_tril, vec_to_spd, vec_to_diag_spd, spd_to_vec, CovarianceParam
+export residual_mlp, HybridTransition, HybridObservation, DEKF, init_params, noise_covariances
+export state_dim, meas_dim
+export static_vec, static_mat, dense, value_and_jacobian, BoundControl
+export transition_and_jacobian, observation_and_jacobian
+export fast_jacobian_supported, mlp_value_and_jacobian, nn_value_and_jacobian, lux_nn_value_and_jacobian
+export ekf_step, innovation_nll, filter_loss, run_filter, state_rmse
+export random_window, train
+export double_integrator, drag_dynamics, range_bearing, simulate
+
+end

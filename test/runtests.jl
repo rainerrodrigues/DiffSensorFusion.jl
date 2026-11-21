@@ -1,0 +1,169 @@
+using DiffSensorFusion
+using Test, Random, LinearAlgebra, Lux, StaticArrays, NNlib, ComponentArrays
+using Zygote, ForwardDiff
+
+@testset "DiffSensorFusion" begin
+    @testset "covariance parameterisation" begin
+        rng = Xoshiro(0)
+        for n in 1:5
+            v = randn(rng, n_tril(n))
+            Σ = vec_to_spd(v, n)
+            @test Σ ≈ Σ'
+            @test isposdef(Σ)
+            @test vec_to_spd(spd_to_vec(Σ), n) ≈ Σ
+        end
+        Σd = vec_to_diag_spd([-3.0, 0.0, 2.0])
+        @test isdiag(Σd) && all(diag(Σd) .> 0)
+        @test vec_to_diag_spd(spd_to_vec(Σd; diagonal = true)) ≈ Σd
+        @test_throws DimensionMismatch vec_to_spd(zeros(4), 3)
+        # Zygote through the covariance map
+        v = randn(rng, 6)
+        g = Zygote.gradient(v -> sum(abs2, vec_to_spd(v, 3)), v)[1]
+        @test g ≈ ForwardDiff.gradient(v -> sum(abs2, vec_to_spd(v, 3)), v)
+    end
+
+    @testset "EKF reduces to the linear Kalman filter" begin
+        dt = 0.1
+        Fm = [1.0 dt; 0.0 1.0]
+        Hm = [1.0 0.0]
+        f = DEKF(HybridTransition((x, u, dt) -> Fm * x .+ [0.0, dt] .* u, 2, 1, dt; nn = nothing),
+                 HybridObservation(x -> Hm * x, 2, 1))
+        θ, st = init_params(Xoshiro(1), f; Q0 = 0.01, R0 = 0.25)
+        Q, R = noise_covariances(f, θ)
+        x, P, u, z = [0.5, -1.0], [1.0 0.2; 0.2 2.0], [0.3], [0.7]
+
+        xp = Fm * x .+ [0.0, dt] .* u
+        Pp = Fm * P * Fm' + Q
+        S = Hm * Pp * Hm' + R
+        K = Pp * Hm' / S
+        @test Q ≈ 0.01I && R ≈ 0.25I
+
+        static_args = (SVector{2}(x), SMatrix{2, 2}(P), SVector{1}(u), SVector{1}(z))
+        for (args, QR) in (((x, P, u, z), (Q, R)), (static_args, (SMatrix{2, 2}(Q), SMatrix{1, 1}(R))))
+            out = ekf_step(args..., f, θ, st, QR...)
+            @test out.x ≈ xp + K * (z - Hm * xp)
+            @test out.P ≈ (I - K * Hm) * Pp
+            @test out.S ≈ S
+            @test (out.x isa SVector) == (args[1] isa SVector)
+            @test (out.P isa SMatrix) == (args[1] isa SVector)
+        end
+    end
+
+    @testset "value_and_jacobian rrule" begin
+        g(x, u, dt) = SVector(x[1] * x[2] + u[1], sin(x[2]) * dt, x[1]^3)
+        for x in ([0.3, -1.2], SVector(0.3, -1.2))
+            out = x isa SVector ? Val(3) : nothing
+            y, J = value_and_jacobian(g, out, x, [0.5], 0.1)
+            @test J ≈ [x[2] x[1]; 0 cos(x[2]) * 0.1; 3x[1]^2 0]
+            @test (y isa SVector) == (x isa SVector)
+            W, w = [1.0 2; 3 4; 5 6], [1.0, -1, 2]
+            L(ξ) = (r = value_and_jacobian(g, out, ξ, [0.5], 0.1); sum(W .* r[2]) + dot(w, r[1]))
+            @test Zygote.gradient(L, x)[1] ≈ ForwardDiff.gradient(L, Vector(x))
+        end
+        v = [1.0, 2.0]
+        @test Zygote.gradient(v -> sum(abs2, static_vec(Val(2), v)), v)[1] ≈ 2v
+        A = [1.0 2; 3 4]
+        @test Zygote.gradient(A -> sum(abs2, static_mat(Val(2), Val(2), A)), A)[1] ≈ 2A
+        @test Zygote.gradient(v -> sum(abs2, dense(v)), SVector(1.0, 2.0))[1] ≈ [2.0, 4.0]
+    end
+
+    # Shared small hybrid problem
+    dt = 0.05
+    rng = Xoshiro(7)
+    model = DEKF(HybridTransition(double_integrator, 4, 2, dt; nn = residual_mlp(6, 4; hidden = 8)),
+                 HybridObservation(range_bearing, 4, 2; nn = residual_mlp(4, 2; hidden = 4, depth = 1)),
+                 R = CovarianceParam(2; diagonal = true))
+    θ0, st = init_params(rng, model; Q0 = 1e-3, R0 = Diagonal([0.01, 4e-4]))
+    tr = simulate(rng; T = 15, dt)
+
+    @testset "nested AD gradient matches ForwardDiff" begin
+        # Perturb so the zero-initialised output layers don't mask any gradient path
+        θ = θ0 .+ 0.05 .* randn(Xoshiro(3), length(θ0))
+        for (mse, nll) in ((0.0, 1.0), (1.0, 0.0), (1.0, 1.0)), static in (true, false)
+            L(t) = filter_loss(model, t, st, tr; mse_weight = mse, nll_weight = nll, static)
+            gz = Zygote.gradient(L, θ)[1]
+            gf = ForwardDiff.gradient(L, θ)
+            @test isapprox(gz, gf; rtol = 1e-7, atol = 1e-10)
+            # The transition network must receive gradient (incl. via the Jacobian F)
+            @test norm(gz.f) > 0
+        end
+    end
+
+    @testset "gradient flows through the Jacobian F" begin
+        # Loss that depends on the transition network *only* through F = ∂f/∂x.
+        θ = θ0 .+ 0.05 .* randn(Xoshiro(4), length(θ0))
+        x, u = tr.x0, tr.U[1]
+        function L(t)
+            _, F = transition_and_jacobian(model.transition, SVector{4}(x), SVector{2}(u), t.f, st.f)
+            # subtract the (parameter-free) physics Jacobian so only the network part remains
+            _, Fphys = value_and_jacobian(double_integrator, Val(4), SVector{4}(x), SVector{2}(u), dt)
+            return sum(abs2, F - Fphys)
+        end
+        gz = Zygote.gradient(L, θ)[1]
+        @test norm(gz.f) > 0
+        @test isapprox(gz, ForwardDiff.gradient(L, θ); rtol = 1e-8, atol = 1e-12)
+    end
+
+    @testset "fast MLP Jacobian rrule matches Lux nested AD" begin
+        r = Xoshiro(11)
+        for acts in ((tanh, tanh), (sigmoid, softplus), (relu, NNlib.tanh_fast), (NNlib.sigmoid_fast, identity))
+            nn = Chain(Dense(6 => 7, acts[1]), Dense(7 => 5, acts[2]), Dense(5 => 4))
+            @test fast_jacobian_supported(nn)
+            ps, stn = Lux.setup(r, nn)
+            ps = ComponentArray(f64(ps)) .+ 0.1 .* randn(r, Lux.parameterlength(nn))
+            x, u, W, w = randn(r, 4), randn(r, 2), randn(r, 4, 4), randn(r, 4)
+            loss(fn) = (p, x) -> (o = fn(nn, x, u, p, stn); dot(w, o[1]) + sum(W .* o[2]) + sum(abs2, o[2]))
+            yf, Jf = nn_value_and_jacobian(nn, x, u, ps, stn)
+            yl, Jl = lux_nn_value_and_jacobian(nn, x, u, ps, stn)
+            @test yf ≈ yl && Jf ≈ Jl
+            gf = Zygote.gradient(loss(nn_value_and_jacobian), ps, x)
+            gl = Zygote.gradient(loss(lux_nn_value_and_jacobian), ps, x)
+            @test gf[1] ≈ gl[1] && gf[2] ≈ gl[2]
+            # also without a bound control (observation-model usage)
+            lo(p) = (o = nn_value_and_jacobian(nn, randn(Xoshiro(1), 6), nothing, p, stn); sum(o[1]) + sum(o[2]))
+            @test Zygote.gradient(lo, ps)[1] ≈ ForwardDiff.gradient(lo, ps)
+        end
+        @test !fast_jacobian_supported(Chain(Dense(2 => 3, gelu), Dense(3 => 2)))
+        @test !fast_jacobian_supported(Chain(Dense(2 => 3, tanh; use_bias = false), Dense(3 => 2)))
+        @test !fast_jacobian_supported(Dense(2 => 2))
+    end
+
+    @testset "unsupported networks fall back to Lux nested AD" begin
+        fb = DEKF(HybridTransition(double_integrator, 4, 2, dt; nn = Chain(Dense(6 => 5, gelu), Dense(5 => 4))),
+                  HybridObservation(range_bearing, 4, 2))
+        θf, stf = init_params(Xoshiro(2), fb)
+        θf = θf .+ 0.05 .* randn(Xoshiro(3), length(θf))
+        L(t) = filter_loss(fb, t, stf, tr; mse_weight = 1.0)
+        @test isapprox(Zygote.gradient(L, θf)[1], ForwardDiff.gradient(L, θf); rtol = 1e-7, atol = 1e-10)
+    end
+
+    @testset "static and dense paths agree" begin
+        θ = θ0 .+ 0.05 .* randn(Xoshiro(5), length(θ0))
+        @test filter_loss(model, θ, st, tr; mse_weight = 1.0, static = true) ≈
+              filter_loss(model, θ, st, tr; mse_weight = 1.0, static = false)
+        rs, rd = run_filter(model, θ, st, tr; static = true), run_filter(model, θ, st, tr; static = false)
+        @test rs.X̂ ≈ rd.X̂ && rs.P̂ ≈ rd.P̂
+        @test rs.X̂[1] isa Vector{Float64}
+        # physics-only static filter is allocation-light
+        phys = DEKF(HybridTransition(double_integrator, 4, 2, dt; nn = nothing), HybridObservation(range_bearing, 4, 2))
+        θp, stp = init_params(Xoshiro(0), phys)
+        filter_loss(phys, θp, stp, tr)
+        @test (@allocated filter_loss(phys, θp, stp, tr)) < 20_000
+    end
+
+    @testset "windows and missing truth" begin
+        w = random_window(tr, 5, Xoshiro(1))
+        @test length(w.Z) == length(w.U) == length(w.X) == 5
+        @test_throws ArgumentError filter_loss(model, θ0, st, (; tr.x0, tr.P0, tr.U, tr.Z); mse_weight = 1.0)
+        @test isfinite(filter_loss(model, θ0, st, (; tr.x0, tr.P0, tr.U, tr.Z)))
+    end
+
+    @testset "training decreases the loss" begin
+        trajs = [simulate(Xoshiro(s); T = 30, dt) for s in 1:3]
+        L(t) = sum(filter_loss(model, t, st, x; mse_weight = 1.0) for x in trajs)
+        θ, losses = train(model, θ0, st, trajs; maxiters = 40, lr = 3e-3, mse_weight = 1.0,
+                          rng = Xoshiro(0), verbose = false)
+        @test length(losses) >= 40
+        @test L(θ) < L(θ0)
+    end
+end

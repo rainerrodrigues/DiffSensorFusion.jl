@@ -1,0 +1,85 @@
+# DiffSensorFusion.jl
+
+A differentiable Extended Kalman Filter (dEKF) for hybrid physics + neural sensor fusion
+in Julia. Known kinematics are augmented with learnable Lux residual networks. The noise
+covariances `Q` and `R` are learned through a Cholesky parameterisation, and the whole
+filter is trained end to end with Zygote.
+
+## Quick start
+
+```julia
+using DiffSensorFusion, Random, LinearAlgebra
+rng, dt = Xoshiro(0), 0.05
+
+model = DEKF(
+    HybridTransition(double_integrator, 4, 2, dt; nn = residual_mlp(6, 4)),  # x⁺ = f_phys + NN
+    HybridObservation(range_bearing, 4, 2);                                 # known sensor model
+    R = CovarianceParam(2; diagonal = true))                                # independent channels
+
+θ, st = init_params(rng, model; Q0 = 1e-3, R0 = Diagonal([0.05, 0.005]))
+data  = [simulate(rng; T = 200, dt) for _ in 1:16]       # (; x0, P0, U, Z, X)
+
+θ, losses = train(model, θ, st, data; window = 50, maxiters = 400, lr = 3e-3, mse_weight = 1.0)
+est = run_filter(model, θ, st, data[1])                   # est.X̂, est.P̂, est.innovations
+Q, R = noise_covariances(model, θ)
+```
+
+## Design notes
+
+- **Jacobians and nested AD.** Each model is split into a parameter-free physics part and an
+  optional network. The physics Jacobian comes from `value_and_jacobian`, which has its own
+  forward-over-forward `rrule`, so Zygote never traces the physics code. For a network that is a
+  `Chain` of biased `Dense` layers (activations `identity`, `tanh`, `sigmoid`, `relu`, `softplus`,
+  or their `_fast` variants), `mlp_value_and_jacobian` carries the input-Jacobian forward
+  alongside the activations. Its hand-written `rrule` backpropagates through both in a single
+  reverse sweep. Any other Lux layer falls back to `ForwardDiff.jacobian` on a
+  `StatefulLuxLayer`, which Lux rewrites into forward-over-reverse (`fast_jacobian_supported(nn)`
+  tells you which path a network takes). Taking `ForwardDiff.jacobian` of a plain closure that captures the
+  network weights would **silently drop** the gradient that reaches them through `F`. The tests
+  check that gradient against ForwardDiff.
+- **StaticArrays.** `filter_loss(...; static = true)` (the default) and `run_filter` run the
+  loop on `SVector`/`SMatrix`. Sizes come from the types of `x` and `z`, so `ekf_step` is
+  type-stable, and the physics-only filter allocates almost nothing. Write physics functions
+  with `x[SA[1, 2]]`-style indexing so they return `SVector`s (see `double_integrator`).
+- **Positive definiteness.** `Q = LLᵀ + ϵI`, where `L` has a softplus diagonal
+  (`vec_to_spd`). `vec_to_diag_spd` covers independent channels.
+- **Numerics.** Joseph-form covariance update, explicit symmetrisation, and a Kalman gain from
+  a linear solve (no `inv`).
+- **Losses.** `filter_loss` mixes the innovation NLL `½(log det S + yᵀS⁻¹y)` (self-supervised)
+  with a state MSE (supervised), using `nll_weight` and `mse_weight`.
+- **Training.** Optimization.jl with `ClipNorm` + `Adam`. Each iteration samples one trajectory,
+  optionally cut to a random window for truncated backprop.
+
+## Example and tests
+
+```bash
+julia --project=. -t auto examples/train_drag.jl
+julia --project=. -t auto examples/benchmark.jl
+julia --project=. -e 'using Pkg; Pkg.test()'
+```
+
+On the synthetic quadratic-drag benchmark (double-integrator prior, range–bearing sensor),
+test RMSE was 0.98 for the physics-only filter, 0.44 after learning only Q/R
+(self-supervised), and 0.28 for the trained hybrid dEKF.
+
+## Performance
+
+From `julia --project=. examples/benchmark.jl` (state dim 4, T = 200 steps, 1 thread):
+
+| Model | Forward | Zygote gradient |
+|---|---|---|
+| Physics only, original heap arrays | 1.64 ms | 335 ms |
+| Physics only, static + physics `rrule` | 0.04 ms | 47 ms |
+| Hybrid, original (Lux nested AD on `[x; u]`) | 2.98 ms | 601 ms |
+| Hybrid, static + Lux nested AD for the network | 1.6 ms | 356 ms |
+| Hybrid, static + hand-written MLP `rrule` | 2.1 ms | 92 ms |
+
+The training example went from 3 min 41 s to 1 min 9 s with identical results. The fast MLP
+path needs no extra threads. Networks that use the Lux fallback still benefit from `-t auto`.
+
+## Roadmap
+
+- Hand-written Jacobian rules for more layer types (e.g. `gelu`, no-bias `Dense`)
+- Differentiable UKF (sigma points + `cholesky` pullback, no nested AD)
+- Continuous–discrete EKF with `OrdinaryDiffEq` + `SciMLSensitivity` for asynchronous sensors
+- Benchmark the linear case against `DifferenceEquations.jl`; Enzyme backend

@@ -1,0 +1,160 @@
+#=
+Transition and observation models are Lux layers. This matters for nested AD:
+when `ForwardDiff.jacobian` is called on a `StatefulLuxLayer` inside a Zygote
+pass, Lux rewrites it to forward-over-reverse and propagates gradients to the
+layer parameters. A plain closure that captures parameters would instead have
+those gradients silently dropped by Zygote's ForwardDiff rule.
+=#
+
+"""
+    residual_mlp(in_dim, out_dim; hidden = 32, depth = 2, act = tanh)
+
+Small MLP whose final layer is zero-initialised, so the hybrid model starts out
+as the pure physics model and the network learns only the residual.
+"""
+function residual_mlp(in_dim::Int, out_dim::Int; hidden::Int = 32, depth::Int = 2, act = tanh)
+    layers = Any[Dense(in_dim => hidden, act)]
+    for _ in 2:depth
+        push!(layers, Dense(hidden => hidden, act))
+    end
+    push!(layers, Dense(hidden => out_dim; init_weight = zeros32, init_bias = zeros32))
+    return Chain(layers...)
+end
+
+"""
+    HybridTransition(physics, nn, state_dim, ctrl_dim, dt)
+
+Discrete hybrid (UDE-style) transition `x⁺ = physics(x, u, dt) + nn([x; u])`.
+Called on the stacked input `[x; u]`. Pass `nn = nothing` for physics only.
+"""
+struct HybridTransition{F, N} <: Lux.AbstractLuxContainerLayer{(:nn,)}
+    physics::F
+    nn::N
+    state_dim::Int
+    ctrl_dim::Int
+    dt::Float64
+end
+
+function HybridTransition(physics, state_dim::Int, ctrl_dim::Int, dt::Real; nn = residual_mlp(state_dim + ctrl_dim, state_dim))
+    return HybridTransition(physics, isnothing(nn) ? NoOpLayer() : nn, state_dim, ctrl_dim, Float64(dt))
+end
+
+function (m::HybridTransition)(xu::AbstractVector, ps, st)
+    x = xu[1:m.state_dim]
+    u = xu[(m.state_dim + 1):end]
+    x_phys = m.physics(x, u, m.dt)
+    m.nn isa NoOpLayer && return x_phys, st
+    corr, st_nn = m.nn(xu, ps.nn, st.nn)
+    return x_phys .+ corr, (; nn = st_nn)
+end
+
+"""
+    HybridObservation(h, nn, state_dim, meas_dim)
+
+Observation model `z = h(x) + nn(x)`. Pass `nn = nothing` for a fixed, known sensor model.
+"""
+struct HybridObservation{F, N} <: Lux.AbstractLuxContainerLayer{(:nn,)}
+    h::F
+    nn::N
+    state_dim::Int
+    meas_dim::Int
+end
+
+function HybridObservation(h, state_dim::Int, meas_dim::Int; nn = nothing)
+    return HybridObservation(h, isnothing(nn) ? NoOpLayer() : nn, state_dim, meas_dim)
+end
+
+function (m::HybridObservation)(x::AbstractVector, ps, st)
+    z = m.h(x)
+    m.nn isa NoOpLayer && return z, st
+    corr, st_nn = m.nn(x, ps.nn, st.nn)
+    return z .+ corr, (; nn = st_nn)
+end
+
+"""
+    BoundControl(model, u)
+
+Lux wrapper that fixes the control `u`, turning a network on `[x; u]` into a function of
+`x` alone so its Jacobian is `n×n` (and Lux's nested-AD rule still applies).
+"""
+struct BoundControl{M, U} <: Lux.AbstractLuxWrapperLayer{:model}
+    model::M
+    u::U
+end
+(b::BoundControl)(x, ps, st) = b.model(vcat(x, b.u), ps, st)
+
+_outval(::StaticVector{N}) where {N} = Val(N)
+_outval(::AbstractVector) = nothing
+
+_like(::StaticVector{N}, v) where {N} = static_vec(Val(N), v)
+_like(::StaticMatrix{N, M}, A) where {N, M} = static_mat(Val(N), Val(M), A)
+_like(_, v) = v
+
+"""
+    transition_and_jacobian(m::HybridTransition, x, u, ps, st) -> (x_pred, F)
+
+Predicted state and `F = ∂x_pred/∂x`. The physics part goes through
+[`value_and_jacobian`](@ref) (cheap, static-array friendly); the residual network goes
+through [`nn_value_and_jacobian`](@ref) (hand-written rrule for Dense chains, Lux nested
+AD otherwise). With `x::SVector{N}` the results are `SVector`/`SMatrix`.
+"""
+function transition_and_jacobian(m::HybridTransition, x, u, ps, st)
+    xp, F = value_and_jacobian(m.physics, _outval(x), x, u, m.dt)
+    m.nn isa NoOpLayer && return xp, F
+    y, J = nn_value_and_jacobian(m.nn, x, u, ps.nn, st.nn)
+    return xp + _like(xp, y), F + _like(F, J)
+end
+
+"""
+    observation_and_jacobian(m::HybridObservation, out, x, ps, st) -> (z_pred, H)
+
+Predicted measurement and `H = ∂z_pred/∂x`. `out = Val(M)` returns static results.
+"""
+function observation_and_jacobian(m::HybridObservation, out, x, ps, st)
+    zp, H = value_and_jacobian(m.h, out, x)
+    m.nn isa NoOpLayer && return zp, H
+    y, J = nn_value_and_jacobian(m.nn, x, nothing, ps.nn, st.nn)
+    return zp + _like(zp, y), H + _like(H, J)
+end
+
+"""
+    DEKF(transition, observation; Q = CovarianceParam(n), R = CovarianceParam(m))
+
+A differentiable EKF: a hybrid transition, an observation model, and the
+parameterisation of the learnable process / measurement noise covariances.
+"""
+struct DEKF{T <: HybridTransition, O <: HybridObservation}
+    transition::T
+    observation::O
+    Q::CovarianceParam
+    R::CovarianceParam
+end
+
+function DEKF(transition::HybridTransition, observation::HybridObservation;
+              Q = CovarianceParam(transition.state_dim), R = CovarianceParam(observation.meas_dim))
+    transition.state_dim == observation.state_dim || throw(DimensionMismatch("state dims differ"))
+    return DEKF(transition, observation, Q, R)
+end
+
+state_dim(f::DEKF) = f.transition.state_dim
+meas_dim(f::DEKF) = f.observation.meas_dim
+
+"""
+    init_params(rng, f::DEKF; Q0 = 1e-2, R0 = 1e-1)
+
+Return `(θ, st)`: all learnable parameters packed in a single `ComponentArray`
+(`θ.f`, `θ.h` for the networks, `θ.q`, `θ.r` for the covariance factors), and the Lux states.
+`Q0`/`R0` (scalar variance or matrix) set the initial covariance guess.
+"""
+function init_params(rng::AbstractRNG, f::DEKF; Q0 = 1e-2, R0 = 1e-1)
+    ps_f, st_f = Lux.setup(rng, f.transition)
+    ps_h, st_h = Lux.setup(rng, f.observation)
+    θ = ComponentArray(; f = f64(ps_f), h = f64(ps_h),
+                       q = init_cov_vec(f.Q, Q0), r = init_cov_vec(f.R, R0))
+    return θ, (; f = st_f, h = st_h)
+end
+
+"""
+    noise_covariances(f::DEKF, θ) -> (Q, R)
+"""
+noise_covariances(f::DEKF, θ) = (build_cov(f.Q, θ.q), build_cov(f.R, θ.r))
