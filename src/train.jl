@@ -1,18 +1,45 @@
 """
-    random_window(traj, len, rng; x0_from_truth = true)
+    filter_state_at(f::DEKF, θ, st, traj, k; static = true) -> (x, P)
+
+Filtered state estimate and covariance after the first `k` steps of `traj`
+(`k = 0` returns `traj.x0, traj.P0`). Not differentiated: used to warm-start windows.
+"""
+function filter_state_at(f::DEKF, θ, st, traj, k::Int; static::Bool = true)
+    k == 0 && return traj.x0, traj.P0
+    sub = (; traj.x0, traj.P0, U = traj.U[1:k], Z = traj.Z[1:k])
+    r = run_filter(f, θ, st, sub; static)
+    return r.X̂[end], r.P̂[end]
+end
+
+"""
+    random_window(traj, len, rng, f::DEKF, θ, st; warmstart = :filter)
 
 Cut a random length-`len` sub-trajectory out of `traj` for truncated backprop.
-If ground truth is available and `x0_from_truth`, the window's initial state is the
-true state just before the window; otherwise the original `x0` is kept (only sensible
-for windows starting at 1).
+
+The window needs an initial `(x0, P0)` that matches its first step:
+- `warmstart = :filter` (default): run the filter with the current parameters `θ` over the
+  steps before the window and use its estimate and covariance. Needs no ground truth.
+- `warmstart = :truth`: use the true state just before the window with `traj.P0`
+  (requires `traj.X`).
+
+Windows starting at step 1 always use `traj.x0, traj.P0`.
 """
-function random_window(traj, len::Int, rng::AbstractRNG; x0_from_truth::Bool = true)
+function random_window(traj, len::Int, rng::AbstractRNG, f::DEKF, θ, st; warmstart::Symbol = :filter)
     T = length(traj.Z)
     len >= T && return traj
     s = rand(rng, 1:(T - len + 1))
     r = s:(s + len - 1)
-    x0 = (s > 1 && x0_from_truth && haskey(traj, :X)) ? traj.X[s - 1] : traj.x0
-    w = (; x0, P0 = traj.P0, U = traj.U[r], Z = traj.Z[r])
+    x0, P0 = if s == 1
+        traj.x0, traj.P0
+    elseif warmstart === :filter
+        filter_state_at(f, θ, st, traj, s - 1)
+    elseif warmstart === :truth
+        haskey(traj, :X) || throw(ArgumentError("warmstart = :truth requires ground truth traj.X"))
+        traj.X[s - 1], traj.P0
+    else
+        throw(ArgumentError("warmstart must be :filter or :truth, got :$warmstart"))
+    end
+    w = (; x0, P0, U = traj.U[r], Z = traj.Z[r])
     return haskey(traj, :X) ? merge(w, (; X = traj.X[r])) : w
 end
 
@@ -25,18 +52,22 @@ trajectory (and optionally a random window of it).
 Keyword arguments
 - `maxiters = 300`, `lr = 1e-3`, `clip = 1.0` (gradient-norm clip)
 - `window = nothing`: length of random sub-trajectories; `nothing` uses full trajectories
+- `warmstart = :filter`: how windows get their initial state (see [`random_window`](@ref))
 - `mse_weight = 0.0`, `nll_weight = 1.0`: loss mix (see [`filter_loss`](@ref))
 - `rng`, `callback_every = 25`, `verbose = true`
 """
 function train(f::DEKF, θ0, st, trajs::AbstractVector;
                maxiters::Int = 300, lr = 1e-3, clip = 1.0, window = nothing,
-               mse_weight = 0.0, nll_weight = 1.0,
+               mse_weight = 0.0, nll_weight = 1.0, warmstart::Symbol = :filter,
                rng::AbstractRNG = Random.default_rng(), callback_every::Int = 25, verbose::Bool = true)
     # Stochastic minibatch: one (windowed) trajectory per iteration, drawn here so
     # the loss closure stays pure for Zygote.
     batch = Ref(trajs[1])
-    resample!() = (t = rand(rng, trajs); batch[] = isnothing(window) ? t : random_window(t, window, rng))
-    resample!()
+    function resample!(θ)
+        t = rand(rng, trajs)
+        batch[] = isnothing(window) ? t : random_window(t, window, rng, f, θ, st; warmstart)
+    end
+    resample!(θ0)
 
     loss(θ, _) = filter_loss(f, θ, st, batch[]; mse_weight, nll_weight)
 
@@ -48,7 +79,7 @@ function train(f::DEKF, θ0, st, trajs::AbstractVector;
         if verbose && (iter[] % callback_every == 0 || iter[] == 1)
             @info "iter $(iter[])" loss = round(l; sigdigits = 5)
         end
-        resample!()
+        resample!(state.u)   # warm-start the next window with the current parameters
         return false
     end
 

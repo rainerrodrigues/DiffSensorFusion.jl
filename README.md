@@ -13,7 +13,7 @@ rng, dt = Xoshiro(0), 0.05
 
 model = DEKF(
     HybridTransition(double_integrator, 4, 2, dt; nn = residual_mlp(6, 4)),  # x⁺ = f_phys + NN
-    HybridObservation(range_bearing, 4, 2);                                 # known sensor model
+    HybridObservation(range_bearing, 4, 2; residual = AngleResidual(2));    # known sensor, bearing wrapped
     R = CovarianceParam(2; diagonal = true))                                # independent channels
 
 θ, st = init_params(rng, model; Q0 = 1e-3, R0 = Diagonal([0.05, 0.005]))
@@ -48,7 +48,12 @@ Q, R = noise_covariances(model, θ)
 - **Losses.** `filter_loss` mixes the innovation NLL `½(log det S + yᵀS⁻¹y)` (self-supervised)
   with a state MSE (supervised), using `nll_weight` and `mse_weight`.
 - **Training.** Optimization.jl with `ClipNorm` + `Adam`. Each iteration samples one trajectory,
-  optionally cut to a random window for truncated backprop.
+  optionally cut to a random window for truncated backprop. Each window starts from the
+  filter's own estimate (`x`, `P`) just before it, computed with the current parameters
+  (`warmstart = :filter`), so windows work without ground truth.
+- **Angular measurements.** The innovation is `residual(z, z_pred)` on the observation model.
+  `AngleResidual(idx)` wraps the chosen components to (-π, π]. Without it, a bearing that crosses
+  ±π looks like a 2π error and the filter diverges.
 
 ## Example and tests
 
@@ -59,8 +64,9 @@ julia --project=. -e 'using Pkg; Pkg.test()'
 ```
 
 On the synthetic quadratic-drag benchmark (double-integrator prior, range–bearing sensor),
-test RMSE was 0.98 for the physics-only filter, 0.44 after learning only Q/R
-(self-supervised), and 0.28 for the trained hybrid dEKF.
+test RMSE was 0.98 for the physics-only filter, 0.41 after learning only Q/R
+(self-supervised), and 0.28 for the trained hybrid dEKF. The learned bearing variance still
+comes out about 4× the true value, which suggests R is absorbing some model mismatch.
 
 ## Performance
 

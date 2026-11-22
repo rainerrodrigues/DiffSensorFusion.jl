@@ -21,8 +21,8 @@ function ekf_step(x, P, u, z, f::DEKF, θ, st, Q, R)
     # 2. Predicted measurement and H = ∂h/∂x
     z_pred, H = observation_and_jacobian(f.observation, _outval(z), x_pred, θ.h, st.h)
 
-    # 3. Innovation and its covariance
-    y = z - z_pred
+    # 3. Innovation (model-specific, e.g. angle-wrapped) and its covariance
+    y = f.observation.residual(z, z_pred)
     S = symmetrize(H * P_pred * H' + R)
 
     # 4. Kalman gain via a linear solve (K = P⁻Hᵀ S⁻¹, using symmetry of S and P⁻)

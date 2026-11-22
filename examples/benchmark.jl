@@ -10,7 +10,7 @@ using DiffSensorFusion, Random, LinearAlgebra, Zygote, Lux, ForwardDiff
 rng = Xoshiro(1); dt = 0.05
 println("threads = ", Threads.nthreads(), ", T = 200 steps, state dim 4")
 for nnspec in (nothing, :mlp)
-  f = DEKF(HybridTransition(double_integrator,4,2,dt; nn = nnspec===nothing ? nothing : residual_mlp(6,4)), HybridObservation(range_bearing,4,2); R=CovarianceParam(2; diagonal=true))
+  f = DEKF(HybridTransition(double_integrator,4,2,dt; nn = nnspec===nothing ? nothing : residual_mlp(6,4)), HybridObservation(range_bearing,4,2; residual=AngleResidual(2)); R=CovarianceParam(2; diagonal=true))
   θ, st = init_params(rng, f; Q0=1e-3, R0=Diagonal([0.01,4e-4])); θ = θ .+ 0.02 .* randn(rng, length(θ))
   tr = simulate(rng; T=200)
   gf = ForwardDiff.gradient(t->filter_loss(f,t,st,tr; mse_weight=1.0, static=false), θ)

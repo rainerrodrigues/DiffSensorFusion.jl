@@ -71,7 +71,8 @@ using Zygote, ForwardDiff
     dt = 0.05
     rng = Xoshiro(7)
     model = DEKF(HybridTransition(double_integrator, 4, 2, dt; nn = residual_mlp(6, 4; hidden = 8)),
-                 HybridObservation(range_bearing, 4, 2; nn = residual_mlp(4, 2; hidden = 4, depth = 1)),
+                 HybridObservation(range_bearing, 4, 2; nn = residual_mlp(4, 2; hidden = 4, depth = 1),
+                                   residual = AngleResidual(2)),
                  R = CovarianceParam(2; diagonal = true))
     θ0, st = init_params(rng, model; Q0 = 1e-3, R0 = Diagonal([0.01, 4e-4]))
     tr = simulate(rng; T = 15, dt)
@@ -151,11 +152,69 @@ using Zygote, ForwardDiff
         @test (@allocated filter_loss(phys, θp, stp, tr)) < 20_000
     end
 
-    @testset "windows and missing truth" begin
-        w = random_window(tr, 5, Xoshiro(1))
-        @test length(w.Z) == length(w.U) == length(w.X) == 5
-        @test_throws ArgumentError filter_loss(model, θ0, st, (; tr.x0, tr.P0, tr.U, tr.Z); mse_weight = 1.0)
-        @test isfinite(filter_loss(model, θ0, st, (; tr.x0, tr.P0, tr.U, tr.Z)))
+    @testset "angle-wrapped innovations" begin
+        r = AngleResidual(2)
+        z, zp = [5.0, π - 0.01], [5.2, -π + 0.01]       # true bearing error is -0.02, not 2π - 0.02
+        @test r(z, zp) ≈ [-0.2, -0.02]
+        @test r(SVector{2}(z), SVector{2}(zp)) ≈ [-0.2, -0.02]
+        @test r(SVector{2}(z), SVector{2}(zp)) isa SVector{2}
+        @test wrap_angle(3π / 2) ≈ -π / 2 && wrap_angle(-3π / 2) ≈ π / 2
+        @test Zygote.gradient(zp -> sum(abs2, r(z, zp)), zp)[1] ≈ -2 .* r(z, zp)
+
+        # A target crossing the ±π line: the wrapped filter stays sane, plain `-` blows up
+        # Noisy bearings near the crossing land on the opposite side of ±π from the prediction.
+        nrng = Xoshiro(1)
+        # The filter starts slightly off in y, so its prediction crosses later than the truth.
+        cross = (; x0 = [-3.0, 0.45, 0.0, -0.5], P0 = Matrix(0.01I, 4, 4),
+                 U = fill(zeros(2), 40), Z = Vector{Float64}[], X = Vector{Float64}[])
+        x = [-3.0, 0.3, 0.0, -0.5]
+        for k in 1:40
+            x = double_integrator(x, zeros(2), dt)
+            z = Vector(range_bearing(x)) .+ [0.05, 0.02] .* randn(nrng, 2)
+            push!(cross.X, Vector(x))
+            push!(cross.Z, [z[1], wrap_angle(z[2])])     # sensors report bearings in (-π, π]
+        end
+        @test any(z[2] < 0 for z in cross.Z) && any(z[2] > 0 for z in cross.Z)
+        mk(res) = DEKF(HybridTransition(double_integrator, 4, 2, dt; nn = nothing),
+                       HybridObservation(range_bearing, 4, 2; residual = res))
+        wrapped, plain = mk(AngleResidual(2)), mk(-)
+        θw, stw = init_params(Xoshiro(0), wrapped; Q0 = 1e-4, R0 = Diagonal([0.0025, 4e-4]))
+        θn, stn = init_params(Xoshiro(0), plain; Q0 = 1e-4, R0 = Diagonal([0.0025, 4e-4]))
+        @test state_rmse(run_filter(wrapped, θw, stw, cross).X̂, cross.X) < 0.1
+        @test filter_loss(wrapped, θw, stw, cross) < 0
+        @test filter_loss(plain, θn, stn, cross) > 100
+        @test state_rmse(run_filter(plain, θn, stn, cross).X̂, cross.X) > 1
+    end
+
+    @testset "windows warm-start and missing truth" begin
+        long = simulate(Xoshiro(9); T = 40, dt)
+        θ = θ0 .+ 0.05 .* randn(Xoshiro(6), length(θ0))
+        for ws in (:filter, :truth), seed in 1:5
+            w = random_window(long, 10, Xoshiro(seed), model, θ, st; warmstart = ws)
+            @test length(w.Z) == length(w.U) == length(w.X) == 10
+            s = findfirst(k -> long.Z[k] == w.Z[1], eachindex(long.Z))
+            if s == 1
+                @test w.x0 == long.x0 && w.P0 == long.P0
+            elseif ws === :filter
+                x, P = filter_state_at(model, θ, st, long, s - 1)
+                @test w.x0 ≈ x && w.P0 ≈ P
+                # continuing from the warm start reproduces the full-trajectory filter
+                @test run_filter(model, θ, st, w).X̂ ≈ run_filter(model, θ, st, long).X̂[s:(s + 9)]
+            else
+                @test w.x0 == long.X[s - 1]
+            end
+        end
+        nolabel = (; long.x0, long.P0, long.U, long.Z)
+        @test haskey(random_window(nolabel, 10, Xoshiro(1), model, θ, st), :x0)
+        @test_throws ArgumentError begin
+            # find a seed whose window doesn't start at 1, then ask for truth without labels
+            for sd in 1:50
+                random_window(nolabel, 10, Xoshiro(sd), model, θ, st; warmstart = :truth)
+            end
+        end
+        @test filter_state_at(model, θ, st, long, 0) == (long.x0, long.P0)
+        @test_throws ArgumentError filter_loss(model, θ0, st, nolabel; mse_weight = 1.0)
+        @test isfinite(filter_loss(model, θ0, st, nolabel))
     end
 
     @testset "training decreases the loss" begin

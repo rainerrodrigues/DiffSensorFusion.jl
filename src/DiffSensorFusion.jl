@@ -34,13 +34,13 @@ include("train.jl")
 include("synthetic.jl")
 
 export n_tril, vec_to_spd, vec_to_diag_spd, spd_to_vec, CovarianceParam
-export residual_mlp, HybridTransition, HybridObservation, DEKF, init_params, noise_covariances
+export residual_mlp, HybridTransition, HybridObservation, AngleResidual, wrap_angle, DEKF, init_params, noise_covariances
 export state_dim, meas_dim
 export static_vec, static_mat, dense, value_and_jacobian, BoundControl
 export transition_and_jacobian, observation_and_jacobian
 export fast_jacobian_supported, mlp_value_and_jacobian, nn_value_and_jacobian, lux_nn_value_and_jacobian
 export ekf_step, innovation_nll, filter_loss, run_filter, state_rmse
-export random_window, train
+export filter_state_at, random_window, train
 export double_integrator, drag_dynamics, range_bearing, simulate
 
 end

@@ -2,7 +2,8 @@
 Synthetic benchmark: a 2D point mass, state x = [px, py, vx, vy], control u = [ax, ay].
 The nominal model is a frictionless double integrator; the true system also has
 quadratic aerodynamic drag, which the residual network has to discover.
-Measurements are range and bearing from a beacon at the origin (nonlinear h).
+Measurements are range and bearing from a beacon at the origin (nonlinear h). Bearings are
+wrapped to (-π, π], so filters need `residual = AngleResidual(2)` on the observation model.
 =#
 
 """
@@ -47,7 +48,8 @@ function simulate(rng::AbstractRNG; T::Int = 200, dt = 0.05, σ_acc = 0.3,
         u = 2.0 .* sin.(ω .* t .+ ϕ)
         w = σ_acc .* randn(rng, 2)  # random acceleration disturbance
         x = drag_dynamics(x, u, dt; c) .+ vcat((dt^2 / 2) .* w, dt .* w)
-        z = range_bearing(x) .+ [σ_range, σ_bearing] .* randn(rng, 2)
+        zn = range_bearing(x) .+ [σ_range, σ_bearing] .* randn(rng, 2)
+        z = [zn[1], wrap_angle(zn[2])]   # a real sensor reports bearings in (-π, π]
         X[k], U[k], Z[k] = x, u, z
     end
     P0 = Matrix(Diagonal([0.1, 0.1, 0.1, 0.1]))

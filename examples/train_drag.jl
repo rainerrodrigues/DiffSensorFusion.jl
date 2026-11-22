@@ -16,12 +16,12 @@ test_set = [simulate(rng; T = 400, dt) for _ in 1:8]
 
 # Physics-only baseline (no residual network), with the same hand-picked noise guesses
 baseline = DEKF(HybridTransition(double_integrator, 4, 2, dt; nn = nothing),
-                HybridObservation(range_bearing, 4, 2); R = CovarianceParam(2; diagonal = true))
+                HybridObservation(range_bearing, 4, 2; residual = AngleResidual(2)); R = CovarianceParam(2; diagonal = true))
 θb, stb = init_params(rng, baseline; Q0 = 1e-3, R0 = Diagonal([0.05, 0.005]))
 
 # Hybrid dEKF: physics + residual MLP, learnable full Q and diagonal R
 model = DEKF(HybridTransition(double_integrator, 4, 2, dt; nn = residual_mlp(6, 4; hidden = 32)),
-             HybridObservation(range_bearing, 4, 2); R = CovarianceParam(2; diagonal = true))
+             HybridObservation(range_bearing, 4, 2; residual = AngleResidual(2)); R = CovarianceParam(2; diagonal = true))
 θ0, st = init_params(rng, model; Q0 = 1e-3, R0 = Diagonal([0.05, 0.005]))
 
 evaluate(f, θ, st) = mean(state_rmse(run_filter(f, θ, st, tr).X̂, tr.X) for tr in test_set)
