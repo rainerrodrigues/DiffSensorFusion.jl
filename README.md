@@ -47,7 +47,11 @@ Q, R = noise_covariances(model, θ)
   a linear solve (no `inv`).
 - **Losses.** `filter_loss` mixes the innovation NLL `½(log det S + yᵀS⁻¹y)` (self-supervised)
   with a state MSE (supervised), using `nll_weight` and `mse_weight`.
-- **Training.** Optimization.jl with `ClipNorm` + `Adam`. Each iteration samples one trajectory,
+- **Training.** Optimization.jl with `ClipNorm` + `Adam`. The covariance parameters get a
+  larger learning rate (`cov_lr_scale = 10` by default). They are in log-like units and
+  usually start an order of magnitude or more from the truth, while Adam moves each parameter
+  by at most about `lr` per step. With a single learning rate, Q and R are still drifting
+  when training stops. Each iteration samples one trajectory,
   optionally cut to a random window for truncated backprop. Each window starts from the
   filter's own estimate (`x`, `P`) just before it, computed with the current parameters
   (`warmstart = :filter`), so windows work without ground truth.
@@ -64,9 +68,17 @@ julia --project=. -e 'using Pkg; Pkg.test()'
 ```
 
 On the synthetic quadratic-drag benchmark (double-integrator prior, range–bearing sensor),
-test RMSE was 0.98 for the physics-only filter, 0.41 after learning only Q/R
-(self-supervised), and 0.28 for the trained hybrid dEKF. The learned bearing variance still
-comes out about 4× the true value, which suggests R is absorbing some model mismatch.
+test RMSE was 0.98 for the physics-only filter, 0.40 after learning only Q/R
+(self-supervised), and 0.31 for the trained hybrid dEKF. The learned R is
+[0.0094, 0.000398], against a true value of [0.01, 0.0004]. RMSE varies a lot with the
+random seed: the hybrid ranged from 0.26 to 0.42 over 4 seeds, so single-run differences
+under about ±0.05 are noise.
+
+Calibrated noise estimates don't automatically mean lower RMSE. When the dynamics model is
+wrong, the Q and R that best explain the innovations differ from the ones that minimise state
+error. Over 4 seeds, the Q/R-only physics filter (no drag term) had a mean RMSE of 0.46 with
+`cov_lr_scale = 10`, versus 0.40 with `cov_lr_scale = 1`, where R stayed inflated about 4×.
+The hybrid was unchanged within noise (0.34 vs 0.33).
 
 ## Performance
 

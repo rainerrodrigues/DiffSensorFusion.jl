@@ -54,11 +54,15 @@ Keyword arguments
 - `window = nothing`: length of random sub-trajectories; `nothing` uses full trajectories
 - `warmstart = :filter`: how windows get their initial state (see [`random_window`](@ref))
 - `mse_weight = 0.0`, `nll_weight = 1.0`: loss mix (see [`filter_loss`](@ref))
+- `cov_lr_scale = 10.0`: learning-rate multiplier for the covariance parameters `q`, `r`.
+  They live in log-like units and usually start an order of magnitude or more from the
+  truth, while Adam moves each parameter by at most about `lr` per step; without the boost,
+  Q and R are typically still drifting when training stops.
 - `rng`, `callback_every = 25`, `verbose = true`
 """
 function train(f::DEKF, θ0, st, trajs::AbstractVector;
                maxiters::Int = 300, lr = 1e-3, clip = 1.0, window = nothing,
-               mse_weight = 0.0, nll_weight = 1.0, warmstart::Symbol = :filter,
+               mse_weight = 0.0, nll_weight = 1.0, warmstart::Symbol = :filter, cov_lr_scale = 10.0,
                rng::AbstractRNG = Random.default_rng(), callback_every::Int = 25, verbose::Bool = true)
     # Stochastic minibatch: one (windowed) trajectory per iteration, drawn here so
     # the loss closure stays pure for Zygote.
@@ -69,7 +73,12 @@ function train(f::DEKF, θ0, st, trajs::AbstractVector;
     end
     resample!(θ0)
 
-    loss(θ, _) = filter_loss(f, θ, st, batch[]; mse_weight, nll_weight)
+    # Per-group learning rate: optimise φ = θ ./ scale. Adam's step is invariant to gradient
+    # scale, so a step of ~lr in φ is a step of ~scale·lr in θ for the covariance block.
+    scale = one.(θ0)
+    scale.q .= cov_lr_scale
+    scale.r .= cov_lr_scale
+    loss(φ, _) = filter_loss(f, φ .* scale, st, batch[]; mse_weight, nll_weight)
 
     losses = Float64[]
     iter = Ref(0)
@@ -79,13 +88,13 @@ function train(f::DEKF, θ0, st, trajs::AbstractVector;
         if verbose && (iter[] % callback_every == 0 || iter[] == 1)
             @info "iter $(iter[])" loss = round(l; sigdigits = 5)
         end
-        resample!(state.u)   # warm-start the next window with the current parameters
+        resample!(state.u .* scale)   # warm-start the next window with the current parameters
         return false
     end
 
     optf = OptimizationFunction(loss, AutoZygote())
-    prob = OptimizationProblem(optf, θ0)
+    prob = OptimizationProblem(optf, θ0 ./ scale)
     opt = OptimiserChain(ClipNorm(clip), Adam(lr))
     res = solve(prob, opt; maxiters, callback = cb)
-    return res.u, losses
+    return res.u .* scale, losses
 end

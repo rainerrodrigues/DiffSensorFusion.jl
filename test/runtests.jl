@@ -217,6 +217,19 @@ using Zygote, ForwardDiff
         @test isfinite(filter_loss(model, θ0, st, nolabel))
     end
 
+    @testset "cov_lr_scale speeds up only the covariance parameters" begin
+        trajs = [simulate(Xoshiro(s); T = 30, dt) for s in 1:2]
+        moved(k) = begin
+            θ, _ = train(model, θ0, st, trajs; maxiters = 20, lr = 1e-3, cov_lr_scale = k,
+                         rng = Xoshiro(0), verbose = false)
+            (maximum(abs, θ.r .- θ0.r), maximum(abs, θ.f .- θ0.f))
+        end
+        (r1, f1), (r10, f10) = moved(1.0), moved(10.0)
+        @test r1 <= 20 * 1e-3 * 1.05          # Adam: at most ~lr per step
+        @test r10 > 4 * r1                    # covariance block moves much faster
+        @test f10 < 3 * f1 + 1e-12            # network step size is unchanged in scale
+    end
+
     @testset "training decreases the loss" begin
         trajs = [simulate(Xoshiro(s); T = 30, dt) for s in 1:3]
         L(t) = sum(filter_loss(model, t, st, x; mse_weight = 1.0) for x in trajs)
