@@ -19,6 +19,8 @@ using Zygote
 using NNlib
 using NNlib: softplus
 using StaticArrays
+using Printf
+using SpecialFunctions: gamma_inc_inv
 using ChainRulesCore
 using ChainRulesCore: NoTangent, AbstractZero, ProjectTo, unthunk
 using Optimization
@@ -31,6 +33,7 @@ include("models.jl")
 include("mlp_jacobian.jl")
 include("ekf.jl")
 include("train.jl")
+include("consistency.jl")
 include("synthetic.jl")
 
 export n_tril, vec_to_spd, vec_to_diag_spd, spd_to_vec, CovarianceParam
@@ -41,6 +44,7 @@ export transition_and_jacobian, observation_and_jacobian
 export fast_jacobian_supported, mlp_value_and_jacobian, nn_value_and_jacobian, lux_nn_value_and_jacobian
 export ekf_step, innovation_nll, filter_loss, run_filter, state_rmse
 export filter_state_at, random_window, train
+export chi2_quantile, nees, nis, consistency_test, consistency_report, print_consistency
 export double_integrator, drag_dynamics, range_bearing, simulate
 
 end

@@ -217,6 +217,53 @@ using Zygote, ForwardDiff
         @test isfinite(filter_loss(model, θ0, st, nolabel))
     end
 
+    @testset "NEES/NIS consistency checks" begin
+        # χ² quantiles against standard tables
+        @test chi2_quantile(2, 0.975) ≈ 7.3778 atol = 1e-4
+        @test chi2_quantile(2, 0.025) ≈ 0.05064 atol = 1e-5
+        @test chi2_quantile(4, 0.975) ≈ 11.1433 atol = 1e-4
+        @test chi2_quantile(100, 0.025) ≈ 74.2219 atol = 1e-4
+        @test chi2_quantile(100, 0.975) ≈ 129.5612 atol = 1e-4
+        @test nees([[1.0, 2.0]], [Matrix(4.0I, 2, 2)], [[0.0, 0.0]]) ≈ [1.25]
+        @test nis([[3.0]], [fill(9.0, 1, 1)]) ≈ [1.0]
+
+        # Linear-Gaussian system: the KF with the true Q, R is consistent by construction
+        ldt, Qt, Rt, P0 = 0.1, Diagonal([1e-3, 1e-3, 1e-2, 1e-2]), Diagonal([0.05, 0.05]), Matrix(0.1I, 4, 4)
+        pos(x) = x[SA[1, 2]]
+        lrng = Xoshiro(3)
+        trajs = map(1:50) do _
+            xt = [1.0, 2.0, 0.5, -0.5]
+            x̂0 = xt .+ sqrt(0.1) .* randn(lrng, 4)
+            X, U, Z = Vector{Float64}[], Vector{Float64}[], Vector{Float64}[]
+            for k in 1:100
+                u = randn(lrng, 2)
+                xt = Vector(double_integrator(xt, u, ldt)) .+ sqrt.(diag(Qt)) .* randn(lrng, 4)
+                push!(X, xt); push!(U, u); push!(Z, xt[1:2] .+ sqrt.(diag(Rt)) .* randn(lrng, 2))
+            end
+            (; x0 = x̂0, P0, U, Z, X)
+        end
+        lin = DEKF(HybridTransition(double_integrator, 4, 2, ldt; nn = nothing), HybridObservation(pos, 4, 2);
+                   Q = CovarianceParam(4; diagonal = true), R = CovarianceParam(2; diagonal = true))
+        verdicts(rs) = begin
+            θl, stl = init_params(Xoshiro(0), lin; Q0 = Matrix(Qt), R0 = Matrix(rs * Rt))
+            rep = consistency_report(lin, θl, stl, trajs)
+            (rep.nees.verdict, rep.nis.verdict, rep.nees.ratio, rep.nis.ratio)
+        end
+        ve, vi, re, ri = verdicts(1.0)
+        @test ve == :consistent && vi == :consistent
+        @test 0.9 < re < 1.1 && 0.9 < ri < 1.1
+        @test verdicts(0.1)[1:2] == (:overconfident, :overconfident)
+        @test verdicts(10.0)[1:2] == (:underconfident, :underconfident)
+
+        # Without ground truth only NIS is reported; burnin drops steps
+        θl, stl = init_params(Xoshiro(0), lin; Q0 = Matrix(Qt), R0 = Matrix(Rt))
+        rep = consistency_report(lin, θl, stl, [(; tr.x0, tr.P0, tr.U, tr.Z) for tr in trajs[1:5]]; burnin = 10)
+        @test rep.nees === nothing && rep.nis.steps == 90 && rep.nis.runs == 5
+        @test_throws ArgumentError consistency_report(lin, θl, stl, trajs[1:2]; burnin = 100)
+        io = IOBuffer(); print_consistency(io, consistency_report(lin, θl, stl, trajs[1:3]))
+        @test occursin("NEES", String(take!(io)))
+    end
+
     @testset "cov_lr_scale speeds up only the covariance parameters" begin
         trajs = [simulate(Xoshiro(s); T = 30, dt) for s in 1:2]
         moved(k) = begin

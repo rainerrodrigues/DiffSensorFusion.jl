@@ -80,6 +80,37 @@ error. Over 4 seeds, the Q/R-only physics filter (no drag term) had a mean RMSE 
 `cov_lr_scale = 10`, versus 0.40 with `cov_lr_scale = 1`, where R stayed inflated about 4×.
 The hybrid was unchanged within noise (0.34 vs 0.33).
 
+## Consistency checks
+
+`consistency_report(f, θ, st, trajs)` runs the filter on many trajectories and tests whether
+its covariances match its actual errors (Bar-Shalom §5.4):
+
+- **NIS** `yᵀS⁻¹y ~ χ²(m)` needs only sensor data.
+- **NEES** `eᵀP⁻¹e ~ χ²(n)` needs ground truth.
+
+At each step it averages over runs, checks the two-sided χ² acceptance region, and reports
+`:consistent`, `:overconfident` (covariance too small) or `:underconfident` (too large).
+`nis`, `nees`, `consistency_test` and `chi2_quantile` are exported for custom analyses.
+
+On a linear-Gaussian system with the true Q and R, both tests read consistent (NEES 3.90 vs 4,
+NIS 2.01 vs 2); scaling R by 0.1 or 10 is flagged in the right direction. On the drag example
+(8 test runs, first 20 steps skipped):
+
+| Filter | NEES (expect 4) | NIS (expect 2) |
+|---|---|---|
+| Physics only, untuned Q/R | 39.0, overconfident | 1.56, underconfident |
+| Physics only, learned Q/R | 2.93, underconfident | 2.30, consistent |
+| Hybrid, trained | 3.10, underconfident (borderline) | 2.08, consistent |
+
+Two lessons:
+- **NIS alone can mislead.** The untuned filter's innovations look roughly fine while its state
+  covariance is about 10× too small. Unmodeled dynamics can stay hidden from the innovations.
+- **Training on the innovation likelihood calibrates the innovations, not the state errors.**
+  Both trained filters pass NIS. Their state covariance errs on the cautious side, because Q is
+  inflated to cover the unmodeled drag (learned velocity Q ≈ 0.01, true 2.25e-4).
+
+Check NEES whenever ground truth is available, even for a few runs.
+
 ## Performance
 
 From `julia --project=. examples/benchmark.jl` (state dim 4, T = 200 steps, 1 thread):
