@@ -70,3 +70,38 @@ function ChainRulesCore.rrule(::typeof(value_and_jacobian), g::G, out, x::Abstra
     end
     return (y, J), value_and_jacobian_pullback
 end
+
+"""
+    value_and_jacobian_p(g, out, x, p::NamedTuple, args...) -> (y, J)
+
+Like [`value_and_jacobian`](@ref) for `y = g(x, args..., p)` with learnable physical
+parameters `p` (a NamedTuple of scalars). The custom rrule returns gradients for both `x`
+and `p`, computed with forward-mode AD (`p` is low-dimensional), so Zygote never traces `g`.
+`args` are still treated as constants.
+"""
+function value_and_jacobian_p(g::G, out, x::AbstractVector, p::NamedTuple, args...) where {G}
+    gx = ξ -> _outconv(out, g(ξ, args..., p))
+    return gx(x), ForwardDiff.jacobian(gx, x)
+end
+
+function ChainRulesCore.rrule(::typeof(value_and_jacobian_p), g::G, out, x::AbstractVector,
+                              p::NamedTuple{names}, args...) where {G, names}
+    y, J = value_and_jacobian_p(g, out, x, p, args...)
+    function value_and_jacobian_p_pullback(Δ)
+        ȳ, J̄ = unthunk(Δ)
+        ȳ = ȳ isa AbstractZero ? zero(y) : unthunk(ȳ)
+        J̄ = J̄ isa AbstractZero ? zero(J) : unthunk(J̄)
+        # ∂/∂x: J'ȳ + ∂⟨J̄, J⟩/∂x   (forward-over-forward)
+        x̄ = J' * ȳ + ForwardDiff.gradient(ξ -> dot(J̄, value_and_jacobian_p(g, out, ξ, p, args...)[2]), x)
+        # ∂/∂p of ⟨ȳ, y⟩ + ⟨J̄, J⟩
+        φ = q -> begin
+            pq = NamedTuple{names}(Tuple(q))
+            yq, Jq = value_and_jacobian_p(g, out, x, pq, args...)
+            dot(ȳ, yq) + dot(J̄, Jq)
+        end
+        p̄v = ForwardDiff.gradient(φ, collect(float.(values(p))))
+        p̄ = Tangent{typeof(p)}(; NamedTuple{names}(Tuple(p̄v))...)
+        return (NoTangent(), NoTangent(), NoTangent(), x̄, p̄, map(_ -> NoTangent(), args)...)
+    end
+    return (y, J), value_and_jacobian_p_pullback
+end

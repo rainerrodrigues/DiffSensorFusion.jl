@@ -36,10 +36,10 @@ include("train.jl")
 include("consistency.jl")
 include("synthetic.jl")
 
-export n_tril, vec_to_spd, vec_to_diag_spd, spd_to_vec, CovarianceParam
-export residual_mlp, HybridTransition, HybridObservation, AngleResidual, wrap_angle, DEKF, init_params, noise_covariances
+export invsoftplus, n_tril, vec_to_spd, vec_to_diag_spd, spd_to_vec, CovarianceParam
+export residual_mlp, HybridTransition, HybridObservation, AngleResidual, wrap_angle, DEKF, init_params, noise_covariances, physical_params
 export state_dim, meas_dim
-export static_vec, static_mat, dense, value_and_jacobian, BoundControl
+export static_vec, static_mat, dense, value_and_jacobian, value_and_jacobian_p, BoundControl
 export transition_and_jacobian, observation_and_jacobian
 export fast_jacobian_supported, mlp_value_and_jacobian, nn_value_and_jacobian, lux_nn_value_and_jacobian
 export ekf_step, innovation_nll, filter_loss, run_filter, state_rmse

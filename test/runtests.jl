@@ -264,6 +264,56 @@ using Zygote, ForwardDiff
         @test occursin("NEES", String(take!(io)))
     end
 
+    @testset "learnable physical parameters" begin
+        drag_model(x, u, dt, p) = drag_dynamics(x, u, dt; c = p.c)
+        biased_rb(x, p) = range_bearing(x) .+ SVector(p.b, 0.0)
+
+        # rrule of value_and_jacobian_p against ForwardDiff
+        g(x, u, dt, p) = SVector(p.a * x[1]^2 + u[1], sin(p.k * x[2]) * dt)
+        x, p = SVector(0.4, -0.7), (a = 1.3, k = 0.8)
+        W, w = [1.0 -2; 0.5 3], [0.7, -1.1]
+        L(ξ, a, k) = (r = value_and_jacobian_p(g, Val(2), ξ, (a = a, k = k), [0.2], 0.1); sum(W .* r[2]) + dot(w, r[1]))
+        gz = Zygote.gradient(L, x, p.a, p.k)
+        gf = ForwardDiff.gradient(v -> L(SVector(v[1], v[2]), v[3], v[4]), [x..., p.a, p.k])
+        @test [gz[1]..., gz[2], gz[3]] ≈ gf
+
+        # full-filter gradient, physics params in both models, static and dense
+        pm = DEKF(HybridTransition(drag_model, 4, 2, dt; nn = residual_mlp(6, 4; hidden = 8),
+                                   params = (c = 0.1,), positive = (:c,)),
+                  HybridObservation(biased_rb, 4, 2; params = (b = 0.0,), residual = AngleResidual(2));
+                  R = CovarianceParam(2; diagonal = true))
+        θp, stp = init_params(Xoshiro(0), pm; Q0 = 1e-3, R0 = Diagonal([0.01, 4e-4]))
+        @test physical_params(pm, θp).transition.c ≈ 0.1
+        @test physical_params(pm, θp).observation.b == 0.0
+        @test θp.f.phys.c ≈ invsoftplus(0.1)
+        @test Lux.parameterlength(pm.transition) == Lux.parameterlength(pm.transition.nn) + 1
+        θp = θp .+ 0.05 .* randn(Xoshiro(2), length(θp))
+        for static in (true, false)
+            Lp(t) = filter_loss(pm, t, stp, tr; mse_weight = 1.0, static)
+            gz = Zygote.gradient(Lp, θp)[1]
+            @test isapprox(gz, ForwardDiff.gradient(Lp, θp); rtol = 1e-7, atol = 1e-10)
+            @test gz.f.phys.c != 0 && gz.h.phys.b != 0
+        end
+        # plain Lux call path uses the parameters too
+        @test pm.transition(vcat(tr.x0, tr.U[1]), θp.f, stp.f)[1] ≈
+              drag_model(tr.x0, tr.U[1], dt, physical_params(pm, θp).transition) .+
+              pm.transition.nn(vcat(tr.x0, tr.U[1]), θp.f.nn, stp.f.nn)[1]
+
+        # self-supervised identification of the drag coefficient (true c = 0.3)
+        idm = DEKF(HybridTransition(drag_model, 4, 2, dt; nn = nothing, params = (c = 0.05,), positive = (:c,)),
+                   HybridObservation(range_bearing, 4, 2; residual = AngleResidual(2)); R = CovarianceParam(2; diagonal = true))
+        θi, sti = init_params(Xoshiro(0), idm; Q0 = 1e-3, R0 = Diagonal([0.01, 4e-4]))
+        data = [(; t.x0, t.P0, t.U, t.Z) for t in (simulate(Xoshiro(s); T = 120, dt) for s in 1:6)]
+        θi, _ = train(idm, θi, sti, data; maxiters = 200, lr = 3e-3, window = 50, rng = Xoshiro(1), verbose = false)
+        @test 0.2 < physical_params(idm, θi).transition.c < 0.4
+
+        # argument validation
+        @test_throws ArgumentError HybridTransition(drag_model, 4, 2, dt; nn = nothing, positive = (:c,))
+        @test_throws ArgumentError HybridTransition(drag_model, 4, 2, dt; nn = nothing, params = (c = 0.0,), positive = (:c,))
+        @test_throws ArgumentError HybridTransition(drag_model, 4, 2, dt; nn = nothing, params = (c = 0.1,), positive = (:d,))
+        @test physical_params(model, θ0) == (transition = nothing, observation = nothing)
+    end
+
     @testset "cov_lr_scale speeds up only the covariance parameters" begin
         trajs = [simulate(Xoshiro(s); T = 30, dt) for s in 1:2]
         moved(k) = begin

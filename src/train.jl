@@ -58,11 +58,13 @@ Keyword arguments
   They live in log-like units and usually start an order of magnitude or more from the
   truth, while Adam moves each parameter by at most about `lr` per step; without the boost,
   Q and R are typically still drifting when training stops.
+- `phys_lr_scale = 10.0`: the same for learnable physical parameters (`θ.f.phys`, `θ.h.phys`).
 - `rng`, `callback_every = 25`, `verbose = true`
 """
 function train(f::DEKF, θ0, st, trajs::AbstractVector;
                maxiters::Int = 300, lr = 1e-3, clip = 1.0, window = nothing,
                mse_weight = 0.0, nll_weight = 1.0, warmstart::Symbol = :filter, cov_lr_scale = 10.0,
+               phys_lr_scale = 10.0,
                rng::AbstractRNG = Random.default_rng(), callback_every::Int = 25, verbose::Bool = true)
     # Stochastic minibatch: one (windowed) trajectory per iteration, drawn here so
     # the loss closure stays pure for Zygote.
@@ -78,6 +80,8 @@ function train(f::DEKF, θ0, st, trajs::AbstractVector;
     scale = one.(θ0)
     scale.q .= cov_lr_scale
     scale.r .= cov_lr_scale
+    scale.f.phys .= phys_lr_scale
+    scale.h.phys .= phys_lr_scale
     loss(φ, _) = filter_loss(f, φ .* scale, st, batch[]; mse_weight, nll_weight)
 
     losses = Float64[]

@@ -32,13 +32,19 @@ Fewer parameters and better identifiability than [`vec_to_spd`](@ref).
 vec_to_diag_spd(v::AbstractVector; ϵ = 1e-6) = Matrix(Diagonal(softplus.(v) .+ eltype(v)(ϵ)))
 
 """
+    invsoftplus(y)
+
+Inverse of `softplus` for `y > 0`.
+"""
+invsoftplus(y) = y > 30 ? y : log(expm1(y))
+
+"""
     spd_to_vec(Σ; diagonal = false)
 
 Inverse of [`vec_to_spd`](@ref) / [`vec_to_diag_spd`](@ref) (up to `ϵ`): useful to
 initialise the unconstrained parameters from a prior covariance guess.
 """
 function spd_to_vec(Σ::AbstractMatrix; diagonal::Bool = false, ϵ = 1e-6)
-    invsoftplus(y) = y > 30 ? y : log(expm1(y))
     if diagonal
         return [invsoftplus(Σ[i, i] - ϵ) for i in axes(Σ, 1)]
     end

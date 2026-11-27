@@ -63,6 +63,7 @@ Q, R = noise_covariances(model, θ)
 
 ```bash
 julia --project=. -t auto examples/train_drag.jl
+julia --project=. examples/identify_drag.jl
 julia --project=. -t auto examples/benchmark.jl
 julia --project=. -e 'using Pkg; Pkg.test()'
 ```
@@ -79,6 +80,40 @@ wrong, the Q and R that best explain the innovations differ from the ones that m
 error. Over 4 seeds, the Q/R-only physics filter (no drag term) had a mean RMSE of 0.46 with
 `cov_lr_scale = 10`, versus 0.40 with `cov_lr_scale = 1`, where R stayed inflated about 4×.
 The hybrid was unchanged within noise (0.34 vs 0.33).
+
+## Learnable physical parameters (grey-box identification)
+
+When you know the model's form but not its constants, make the constants learnable instead
+of asking a network to rediscover the physics:
+
+```julia
+drag_model(x, u, dt, p) = drag_dynamics(x, u, dt; c = p.c)
+f = DEKF(HybridTransition(drag_model, 4, 2, dt; nn = nothing, params = (c = 0.05,), positive = (:c,)),
+         HybridObservation(range_bearing, 4, 2; residual = AngleResidual(2)))
+θ, st = init_params(rng, f)
+θ, _ = train(f, θ, st, sensor_only_data; window = 50, maxiters = 300, lr = 3e-3)
+physical_params(f, θ).transition.c
+```
+
+- With `params`, the physics function takes a final argument, `physics(x, u, dt, p)`. The
+  observation model works the same way, `h(x, p)`, for sensor biases or beacon positions.
+- `positive` keeps the named parameters positive through a softplus.
+- Values are stored unconstrained in `θ.f.phys` / `θ.h.phys`; `physical_params` returns them in
+  physical units.
+- `value_and_jacobian_p` has its own `rrule` that differentiates both the prediction and its
+  Jacobian with respect to `p` in forward mode, so Zygote never traces the physics code.
+- Physical parameters get a larger learning rate (`phys_lr_scale = 10`). Without it, `c` only
+  moved from 0.05 to 0.10 in 300 iterations.
+
+From sensor data only (`examples/identify_drag.jl`), the drag coefficient goes from 0.05 to
+0.290 (true 0.3) in 300 iterations, with test RMSE 0.108. That is about 3× better than the
+black-box residual network (0.31), because the model has the right structure and only one
+number to learn. R is recovered ([0.0096, 0.00040]) and NIS is consistent.
+
+NEES reads underconfident (ratio 0.56): a full 4×4 Q is only weakly identifiable from range
+and bearing measurements, and it stays too large. With 1,500 iterations the NEES ratio reaches
+1.15, but Q's entries are still off. A structured Q (e.g. white acceleration noise, `σ²GGᵀ`)
+would fix this; it's on the roadmap.
 
 ## Consistency checks
 
@@ -128,6 +163,7 @@ path needs no extra threads. Networks that use the Lux fallback still benefit fr
 
 ## Roadmap
 
+- Structured process noise (e.g. `Q = σ²GGᵀ` for white acceleration) for identifiable Q
 - Hand-written Jacobian rules for more layer types (e.g. `gelu`, no-bias `Dense`)
 - Differentiable UKF (sigma points + `cholesky` pullback, no nested AD)
 - Continuous–discrete EKF with `OrdinaryDiffEq` + `SciMLSensitivity` for asynchronous sensors
