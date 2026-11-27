@@ -46,12 +46,15 @@ end
 """
     train(f::DEKF, θ0, st, trajs; kwargs...) -> (θ, losses)
 
-End-to-end training with Optimization.jl + Zygote. Each iteration samples one
-trajectory (and optionally a random window of it).
+End-to-end training with Optimization.jl + Zygote. Each iteration averages the loss over
+`batchsize` trajectories drawn at random (each optionally cut to a random window).
 
 Keyword arguments
 - `maxiters = 300`, `lr = 1e-3`, `clip = 1.0` (gradient-norm clip)
 - `window = nothing`: length of random sub-trajectories; `nothing` uses full trajectories
+- `batchsize = 1`: trajectories (or windows) averaged per gradient step. Raise it when the
+  likelihood is flat in some parameters (noise variances, physical constants): with a single
+  window the gradient noise can swamp the true gradient and training stalls short of the optimum.
 - `warmstart = :filter`: how windows get their initial state (see [`random_window`](@ref))
 - `mse_weight = 0.0`, `nll_weight = 1.0`: loss mix (see [`filter_loss`](@ref))
 - `cov_lr_scale = 10.0`: learning-rate multiplier for the covariance parameters `q`, `r`.
@@ -64,14 +67,17 @@ Keyword arguments
 function train(f::DEKF, θ0, st, trajs::AbstractVector;
                maxiters::Int = 300, lr = 1e-3, clip = 1.0, window = nothing,
                mse_weight = 0.0, nll_weight = 1.0, warmstart::Symbol = :filter, cov_lr_scale = 10.0,
-               phys_lr_scale = 10.0,
+               phys_lr_scale = 10.0, batchsize::Int = 1,
                rng::AbstractRNG = Random.default_rng(), callback_every::Int = 25, verbose::Bool = true)
-    # Stochastic minibatch: one (windowed) trajectory per iteration, drawn here so
-    # the loss closure stays pure for Zygote.
-    batch = Ref(trajs[1])
+    batchsize >= 1 || throw(ArgumentError("batchsize must be ≥ 1"))
+    # Stochastic minibatch of (windowed) trajectories, drawn outside the loss so the loss
+    # closure stays pure for Zygote.
+    batch = Ref([trajs[1]])
     function resample!(θ)
-        t = rand(rng, trajs)
-        batch[] = isnothing(window) ? t : random_window(t, window, rng, f, θ, st; warmstart)
+        batch[] = map(1:batchsize) do _
+            t = rand(rng, trajs)
+            isnothing(window) ? t : random_window(t, window, rng, f, θ, st; warmstart)
+        end
     end
     resample!(θ0)
 
@@ -82,7 +88,8 @@ function train(f::DEKF, θ0, st, trajs::AbstractVector;
     scale.r .= cov_lr_scale
     scale.f.phys .= phys_lr_scale
     scale.h.phys .= phys_lr_scale
-    loss(φ, _) = filter_loss(f, φ .* scale, st, batch[]; mse_weight, nll_weight)
+    loss(φ, _) = (θ = φ .* scale;
+                  sum(map(b -> filter_loss(f, θ, st, b; mse_weight, nll_weight), batch[])) / length(batch[]))
 
     losses = Float64[]
     iter = Ref(0)

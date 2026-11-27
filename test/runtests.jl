@@ -22,6 +22,43 @@ using Zygote, ForwardDiff
         @test g ≈ ForwardDiff.gradient(v -> sum(abs2, vec_to_spd(v, 3)), v)
     end
 
+    @testset "structured covariance parameterisations" begin
+        # isotropic
+        sc = ScalarCovariance(3)
+        v = init_cov_vec(sc, 0.25)
+        @test length(v) == DiffSensorFusion.nparams(sc) == 1
+        @test build_cov(sc, v) ≈ 0.25I
+        @test init_cov_vec(sc, Diagonal([0.1, 0.2, 0.3])) ≈ init_cov_vec(sc, 0.2)
+
+        # white acceleration: Q = G Σa Gᵀ with G = [dt²/2 I; dt I]
+        dtw = 0.1
+        wa = white_acceleration_noise(dtw)
+        @test cov_dim(wa) == 4 && DiffSensorFusion.nparams(wa) == 2
+        @test wa.G ≈ [dtw^2/2 0; 0 dtw^2/2; dtw 0; 0 dtw]
+        va = init_cov_vec(wa, Diagonal([0.09, 0.04]))
+        @test driving_noise(wa, va) ≈ Diagonal([0.09, 0.04]) atol = 1e-12
+        Qw = build_cov(wa, va)
+        @test Qw ≈ wa.G * Diagonal([0.09, 0.04]) * wa.G' atol = 1e-8
+        @test isposdef(Qw) && Qw ≈ Qw'
+        @test DiffSensorFusion.nparams(white_acceleration_noise(dtw; isotropic = true)) == 1
+        @test cov_dim(white_acceleration_noise(dtw; dims = 3)) == 6
+
+        # custom G with a full noise model, gradients through build_cov
+        G = [1.0 0; 0.5 1; 0 2]
+        stc = StructuredCovariance(G; noise = CovarianceParam(2))
+        vv = randn(Xoshiro(1), 3)
+        @test Zygote.gradient(v -> sum(abs2, build_cov(stc, v)), vv)[1] ≈
+              ForwardDiff.gradient(v -> sum(abs2, build_cov(stc, v)), vv)
+        @test_throws DimensionMismatch StructuredCovariance(G; noise = ScalarCovariance(3))
+
+        # DEKF checks dimensions
+        tm = HybridTransition(double_integrator, 4, 2, dtw; nn = nothing)
+        om = HybridObservation(range_bearing, 4, 2)
+        @test_throws DimensionMismatch DEKF(tm, om; Q = CovarianceParam(3))
+        @test_throws DimensionMismatch DEKF(tm, om; R = ScalarCovariance(3))
+        @test DEKF(tm, om; Q = wa, R = ScalarCovariance(2)) isa DEKF
+    end
+
     @testset "EKF reduces to the linear Kalman filter" begin
         dt = 0.1
         Fm = [1.0 dt; 0.0 1.0]
@@ -312,6 +349,24 @@ using Zygote, ForwardDiff
         @test_throws ArgumentError HybridTransition(drag_model, 4, 2, dt; nn = nothing, params = (c = 0.0,), positive = (:c,))
         @test_throws ArgumentError HybridTransition(drag_model, 4, 2, dt; nn = nothing, params = (c = 0.1,), positive = (:d,))
         @test physical_params(model, θ0) == (transition = nothing, observation = nothing)
+    end
+
+    @testset "structured Q in the filter and mini-batch training" begin
+        sm = DEKF(HybridTransition(double_integrator, 4, 2, dt; nn = residual_mlp(6, 4; hidden = 8)),
+                  HybridObservation(range_bearing, 4, 2; residual = AngleResidual(2));
+                  Q = white_acceleration_noise(dt), R = ScalarCovariance(2))
+        θs, sts = init_params(Xoshiro(0), sm; Q0 = Diagonal([0.09, 0.09]), R0 = 0.01)
+        @test length(θs.q) == 2 && length(θs.r) == 1
+        θs = θs .+ 0.05 .* randn(Xoshiro(2), length(θs))
+        for static in (true, false)
+            Ls(t) = filter_loss(sm, t, sts, tr; mse_weight = 1.0, static)
+            @test isapprox(Zygote.gradient(Ls, θs)[1], ForwardDiff.gradient(Ls, θs); rtol = 1e-7, atol = 1e-10)
+        end
+        trajs = [simulate(Xoshiro(s); T = 40, dt) for s in 1:4]
+        θb, lb = train(sm, θs, sts, trajs; maxiters = 15, lr = 1e-3, window = 20, batchsize = 3,
+                       rng = Xoshiro(0), verbose = false)
+        @test length(lb) >= 15 && all(isfinite, lb) && θb != θs
+        @test_throws ArgumentError train(sm, θs, sts, trajs; maxiters = 1, batchsize = 0, verbose = false)
     end
 
     @testset "cov_lr_scale speeds up only the covariance parameters" begin

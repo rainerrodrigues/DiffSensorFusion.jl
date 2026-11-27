@@ -200,18 +200,26 @@ end
     DEKF(transition, observation; Q = CovarianceParam(n), R = CovarianceParam(m))
 
 A differentiable EKF: a hybrid transition, an observation model, and the
-parameterisation of the learnable process / measurement noise covariances.
+parameterisation of the learnable process / measurement noise covariances. `Q` and `R` take
+any [`AbstractCovParam`](@ref): [`CovarianceParam`](@ref) (full or diagonal),
+[`ScalarCovariance`](@ref) (`σ²I`) or [`StructuredCovariance`](@ref) (`G Σw Gᵀ`, e.g.
+[`white_acceleration_noise`](@ref)).
 """
-struct DEKF{T <: HybridTransition, O <: HybridObservation}
+struct DEKF{T <: HybridTransition, O <: HybridObservation, QP <: AbstractCovParam, RP <: AbstractCovParam}
     transition::T
     observation::O
-    Q::CovarianceParam
-    R::CovarianceParam
+    Q::QP
+    R::RP
 end
 
 function DEKF(transition::HybridTransition, observation::HybridObservation;
-              Q = CovarianceParam(transition.state_dim), R = CovarianceParam(observation.meas_dim))
+              Q::AbstractCovParam = CovarianceParam(transition.state_dim),
+              R::AbstractCovParam = CovarianceParam(observation.meas_dim))
     transition.state_dim == observation.state_dim || throw(DimensionMismatch("state dims differ"))
+    cov_dim(Q) == transition.state_dim ||
+        throw(DimensionMismatch("Q has dimension $(cov_dim(Q)), state has $(transition.state_dim)"))
+    cov_dim(R) == observation.meas_dim ||
+        throw(DimensionMismatch("R has dimension $(cov_dim(R)), measurement has $(observation.meas_dim)"))
     return DEKF(transition, observation, Q, R)
 end
 

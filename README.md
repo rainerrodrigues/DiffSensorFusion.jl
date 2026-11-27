@@ -41,8 +41,14 @@ Q, R = noise_covariances(model, θ)
   loop on `SVector`/`SMatrix`. Sizes come from the types of `x` and `z`, so `ekf_step` is
   type-stable, and the physics-only filter allocates almost nothing. Write physics functions
   with `x[SA[1, 2]]`-style indexing so they return `SVector`s (see `double_integrator`).
-- **Positive definiteness.** `Q = LLᵀ + ϵI`, where `L` has a softplus diagonal
-  (`vec_to_spd`). `vec_to_diag_spd` covers independent channels.
+- **Noise covariances.** `Q` and `R` take any `AbstractCovParam`. All of them stay positive
+  definite under unconstrained gradient steps.
+  - `CovarianceParam(n)`: full `LLᵀ + ϵI`, where `L` has a softplus diagonal.
+  - `CovarianceParam(n; diagonal = true)`: independent channels.
+  - `ScalarCovariance(n)`: one shared variance, `σ²I`.
+  - `StructuredCovariance(G; noise)`: `G Σw Gᵀ` with a fixed `G` and a learned driving-noise
+    covariance `Σw`. `white_acceleration_noise(dt)` builds it for `[position; velocity]` states,
+    and `driving_noise(f.Q, θ.q)` reads the learned `Σw`.
 - **Numerics.** Joseph-form covariance update, explicit symmetrisation, and a Kalman gain from
   a linear solve (no `inv`).
 - **Losses.** `filter_loss` mixes the innovation NLL `½(log det S + yᵀS⁻¹y)` (self-supervised)
@@ -51,8 +57,10 @@ Q, R = noise_covariances(model, θ)
   larger learning rate (`cov_lr_scale = 10` by default). They are in log-like units and
   usually start an order of magnitude or more from the truth, while Adam moves each parameter
   by at most about `lr` per step. With a single learning rate, Q and R are still drifting
-  when training stops. Each iteration samples one trajectory,
-  optionally cut to a random window for truncated backprop. Each window starts from the
+  when training stops. Each iteration averages the loss over `batchsize` trajectories
+  (default 1), each optionally cut to a random window for truncated backprop. Raise
+  `batchsize` when some parameters only weakly affect the likelihood (noise variances): with a
+  single window, gradient noise swamps their small gradient. Each window starts from the
   filter's own estimate (`x`, `P`) just before it, computed with the current parameters
   (`warmstart = :filter`), so windows work without ground truth.
 - **Angular measurements.** The innovation is `residual(z, z_pred)` on the observation model.
@@ -105,15 +113,30 @@ physical_params(f, θ).transition.c
 - Physical parameters get a larger learning rate (`phys_lr_scale = 10`). Without it, `c` only
   moved from 0.05 to 0.10 in 300 iterations.
 
-From sensor data only (`examples/identify_drag.jl`), the drag coefficient goes from 0.05 to
-0.290 (true 0.3) in 300 iterations, with test RMSE 0.108. That is about 3× better than the
-black-box residual network (0.31), because the model has the right structure and only one
-number to learn. R is recovered ([0.0096, 0.00040]) and NIS is consistent.
+From sensor data only (`examples/identify_drag.jl`: white-acceleration Q, batches of 8,
+600 iterations), everything is recovered:
 
-NEES reads underconfident (ratio 0.56): a full 4×4 Q is only weakly identifiable from range
-and bearing measurements, and it stays too large. With 1,500 iterations the NEES ratio reaches
-1.15, but Q's entries are still off. A structured Q (e.g. white acceleration noise, `σ²GGᵀ`)
-would fix this; it's on the roadmap.
+- drag coefficient 0.05 → 0.304 (true 0.3)
+- R = [0.01, 0.0004] (exact to 3 significant figures)
+- acceleration variance σa² = 0.12 (true 0.09)
+
+Test RMSE is 0.098, about 3× better than the black-box residual network (0.31), and both NEES
+(0.87) and NIS (1.02) are consistent.
+
+**Why structured Q matters.** A free 4×4 Q (10 parameters) is only weakly identifiable from
+range and bearing measurements. With the same budget it ended with position entries about 60×
+too large and NEES underconfident:
+
+| Same data, 900 iterations, batch 8 | Full Q (10 params) | White-acceleration Q (1 param) | True |
+|---|---|---|---|
+| Drag `c` | 0.293 | 0.302 | 0.3 |
+| Test RMSE | 0.101 | 0.098 | |
+| NEES ratio | 0.70, underconfident | 0.88, consistent | 1 |
+| Q diagonal | 8.6e-6, 8.9e-6, 6.1e-4, 5.9e-4 | 1.7e-7, 1.7e-7, 2.7e-4, 2.7e-4 | 1.4e-7, 1.4e-7, 2.2e-4, 2.2e-4 |
+
+Even a 1-parameter Q needs enough training. The likelihood is nearly flat in σa² (going from
+0.09 to 0.4 changes the per-step loss by 0.014), so with one window per step and 300
+iterations, σa² stalled near 0.4. Mini-batches and about 600 iterations fix that.
 
 ## Consistency checks
 
@@ -163,7 +186,6 @@ path needs no extra threads. Networks that use the Lux fallback still benefit fr
 
 ## Roadmap
 
-- Structured process noise (e.g. `Q = σ²GGᵀ` for white acceleration) for identifiable Q
 - Hand-written Jacobian rules for more layer types (e.g. `gelu`, no-bias `Dense`)
 - Differentiable UKF (sigma points + `cholesky` pullback, no nested AD)
 - Continuous–discrete EKF with `OrdinaryDiffEq` + `SciMLSensitivity` for asynchronous sensors
