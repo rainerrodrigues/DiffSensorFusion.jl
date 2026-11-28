@@ -1,8 +1,13 @@
 using DiffSensorFusion
+using Aqua
 using Test, Random, LinearAlgebra, Lux, StaticArrays, NNlib, ComponentArrays
 using Zygote, ForwardDiff
 
 @testset "DiffSensorFusion" begin
+    @testset "Aqua (package quality)" begin
+        Aqua.test_all(DiffSensorFusion)
+    end
+
     @testset "covariance parameterisation" begin
         rng = Xoshiro(0)
         for n in 1:5

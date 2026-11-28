@@ -76,6 +76,22 @@ julia --project=. -t auto examples/benchmark.jl
 julia --project=. -e 'using Pkg; Pkg.test()'
 ```
 
+Requires Julia 1.10 or newer. The test suite includes gradient checks against ForwardDiff and
+[Aqua.jl](https://github.com/JuliaTesting/Aqua.jl) package-quality checks (method ambiguities,
+type piracy, stale dependencies, compat bounds). It passes on Julia 1.10 (LTS) and 1.13, each
+from a clean checkout with freshly resolved dependencies.
+
+### Continuous integration
+
+`.github/workflows/` contains:
+
+- **CI.yml**: runs the tests on Julia LTS and the latest release (Linux), plus the latest
+  release on macOS and Windows, with 2 threads. It also runs `examples/identify_drag.jl` as a
+  smoke test.
+- **CompatHelper.yml**: weekly pull requests that widen `[compat]` when dependencies release new
+  major versions.
+- **Dependabot** (`.github/dependabot.yml`): keeps the workflow actions up to date.
+
 On the synthetic quadratic-drag benchmark (double-integrator prior, range–bearing sensor),
 test RMSE was 0.98 for the physics-only filter, 0.40 after learning only Q/R
 (self-supervised), and 0.31 for the trained hybrid dEKF. The learned R is
