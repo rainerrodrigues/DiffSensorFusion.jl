@@ -1,5 +1,7 @@
 # DiffSensorFusion.jl
 
+[![CI](https://github.com/rainerrodrigues/DiffSensorFusion.jl/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/rainerrodrigues/DiffSensorFusion.jl/actions/workflows/CI.yml)
+
 A differentiable Extended Kalman Filter (dEKF) for hybrid physics + neural sensor fusion
 in Julia. Known kinematics are augmented with learnable Lux residual networks. The noise
 covariances `Q` and `R` are learned through a Cholesky parameterisation, and the whole
