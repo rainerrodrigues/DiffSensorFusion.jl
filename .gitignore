@@ -1,5 +1,5 @@
 Manifest.toml
-*.jl.cov
-*.jl.mem
-*.docx
-*:Zone.Identifier
+docs/build/
+lcov.info
+*.cov
+*.mem

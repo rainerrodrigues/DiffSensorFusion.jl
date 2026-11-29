@@ -2,51 +2,66 @@
     DiffSensorFusion
 
 Differentiable Extended Kalman Filter (dEKF) for hybrid physics + neural sensor fusion.
-Known kinematics are augmented with learnable Lux residual networks, and the noise
-covariances Q and R are learned through a Cholesky parameterisation. Training is
-end-to-end through the whole filter with Zygote (outer, reverse mode) and ForwardDiff
-(inner Jacobians), using Lux's nested-AD support.
+
+Known kinematics/sensor models are augmented with learnable `Lux.jl` residual
+networks, and the noise covariances `Q`, `R` are learned through positive-definite
+parameterisations. The whole predict–update recursion is differentiable with
+`Zygote.jl` (outer reverse mode). The per-step Jacobians `F`, `H` come from
+`ForwardDiff.jl` for the physics and an analytic layer-by-layer Jacobian for MLPs,
+both with correct gradients with respect to the network weights (see
+`jacobians.jl` and `networks.jl`). The Kalman algebra has hand-written adjoints
+(`kalman.jl`).
 """
 module DiffSensorFusion
 
 using LinearAlgebra
 using Random
-using Statistics
-using Lux
+using ChainRulesCore
 using ComponentArrays
 using ForwardDiff
+using Lux
+using NNlib: NNlib, softplus
+using Optimisers
+using Optimisers: OptimiserChain, ClipNorm, ClipGrad, Adam
+using PrecompileTools: @compile_workload, @setup_workload
 using Zygote
-using NNlib
-using NNlib: softplus
-using StaticArrays
-using Printf
-using SpecialFunctions: gamma_inc_inv
-using ChainRulesCore
-using ChainRulesCore: NoTangent, AbstractZero, ProjectTo, unthunk
-using Optimization
-using OptimizationOptimisers
-using Optimisers: OptimiserChain, ClipNorm, Adam
 
 include("covariance.jl")
 include("jacobians.jl")
+include("networks.jl")
 include("models.jl")
-include("mlp_jacobian.jl")
+include("kalman.jl")
 include("ekf.jl")
-include("train.jl")
-include("consistency.jl")
+include("data.jl")
+include("loss.jl")
+include("training.jl")
 include("synthetic.jl")
+include("precompile.jl")
 
-export invsoftplus, n_tril, vec_to_spd, vec_to_diag_spd, spd_to_vec
-export AbstractCovParam, CovarianceParam, ScalarCovariance, StructuredCovariance
-export white_acceleration_noise, driving_noise, build_cov, cov_dim, init_cov_vec
-export residual_mlp, HybridTransition, HybridObservation, AngleResidual, wrap_angle, DEKF, init_params, noise_covariances, physical_params
-export state_dim, meas_dim
-export static_vec, static_mat, dense, value_and_jacobian, value_and_jacobian_p, BoundControl
+# Covariance parameterisations
+export CovarianceParam, CholeskyCovariance, DiagonalCovariance, FixedCovariance
+export covariance, nparams, init_covariance_params, vec_to_spd, inv_softplus
+
+# Jacobians and networks
+export physics_jacobian, physics_value_and_jacobian
+export build_residual_net, residual_net, AnalyticMLP, NestedADNet, net_value_and_jacobian
+
+# Models
+export HybridTransition, HybridObservation, AngleResidual, angle_residual
 export transition_and_jacobian, observation_and_jacobian
-export fast_jacobian_supported, mlp_value_and_jacobian, nn_value_and_jacobian, lux_nn_value_and_jacobian
-export ekf_step, innovation_nll, filter_loss, run_filter, state_rmse
-export filter_state_at, random_window, train
-export chi2_quantile, nees, nis, consistency_test, consistency_report, print_consistency
-export double_integrator, drag_dynamics, range_bearing, simulate
 
-end
+# Filter
+export DiffEKF, setup, noise_covariances, ekf_step, covariance_predict, kalman_update
+export run_filter, FilterResult
+
+# Data
+export Trajectory, window, subsequences, random_windows
+
+# Losses & training
+export FilterLoss, trajectory_loss, dataset_loss, train, optimization_problem
+export OptimiserChain, ClipNorm, ClipGrad, Adam
+
+# Synthetic benchmark
+export Synthetic
+
+end # module

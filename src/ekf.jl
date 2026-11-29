@@ -1,127 +1,151 @@
-"""
-    ekf_step(x, P, u, z, f::DEKF, θ, st, Q, R)
-
-One out-of-place (Zygote-safe) EKF predict–update step.
-
-Works with plain `Vector`/`Matrix` or with `SVector`/`SMatrix` (`x::SVector{n}`,
-`z::SVector{m}`, static `P`, `Q`, `R`): the output sizes are read off the types of `x`
-and `z`, so the static path is type-stable and the matrix algebra is allocation-free.
-
-Physics Jacobians use [`value_and_jacobian`](@ref); network Jacobians use
-`ForwardDiff.jacobian` on a `StatefulLuxLayer`, which Lux turns into correct nested AD
-under an outer Zygote pass.
-
-Returns a NamedTuple `(x, P, x_pred, P_pred, y, S)`.
-"""
-function ekf_step(x, P, u, z, f::DEKF, θ, st, Q, R)
-    # 1. Predict: x⁻ = f(x, u), F = ∂f/∂x
-    x_pred, F = transition_and_jacobian(f.transition, x, u, θ.f, st.f)
-    P_pred = symmetrize(F * P * F' + Q)
-
-    # 2. Predicted measurement and H = ∂h/∂x
-    z_pred, H = observation_and_jacobian(f.observation, _outval(z), x_pred, θ.h, st.h)
-
-    # 3. Innovation (model-specific, e.g. angle-wrapped) and its covariance
-    y = f.observation.residual(z, z_pred)
-    S = symmetrize(H * P_pred * H' + R)
-
-    # 4. Kalman gain via a linear solve (K = P⁻Hᵀ S⁻¹, using symmetry of S and P⁻)
-    K = (S \ (H * P_pred))'
-
-    # 5. Joseph-form update: keeps P symmetric PSD under roundoff
-    x_post = x_pred + K * y
-    A = I - K * H
-    P_post = symmetrize(A * P_pred * A' + K * R * K')
-
-    return (; x = x_post, P = P_post, x_pred, P_pred, y, S)
-end
-
-symmetrize(A) = (A + A') / 2
-
-# Static/dense conversion selected by a size tag (`Val(n)` = static, `nothing` = dense)
-_cv(::Val{N}, v) where {N} = static_vec(Val(N), v)
-_cv(::Nothing, v) = v
-_cm(::Val{N}, ::Val{M}, A) where {N, M} = static_mat(Val(N), Val(M), A)
-_cm(::Nothing, ::Nothing, A) = A
-
-_dims(f::DEKF, static::Bool) = static ? (Val(state_dim(f)), Val(meas_dim(f)), Val(f.transition.ctrl_dim)) :
-                                        (nothing, nothing, nothing)
+# Differentiable EKF: predict–update written out-of-place (Zygote-compatible).
 
 """
-    innovation_nll(y, S)
+    DiffEKF(transition::HybridTransition, observation::HybridObservation;
+            Q = CholeskyCovariance(n), R = DiagonalCovariance(m))
 
-Gaussian negative log-likelihood of the innovation (dropping the constant):
-`½(log det S + yᵀS⁻¹y)`.
+Differentiable extended Kalman filter. All learnable quantities (network weights of
+the process and sensor models, and the noise-covariance parameters) live in a single
+`ComponentArray` created by [`setup`](@ref), with fields `f`, `h`, `q` and `r`.
 """
-innovation_nll(y, S) = (_logdet(S) + dot(y, S \ y)) / 2
-
-# ChainRules' logdet rule is for strided matrices; det's rule is generic. S is SPD and small.
-_logdet(S::StaticMatrix) = log(det(S))
-_logdet(S) = logdet(S)
-
-"""
-    filter_loss(f::DEKF, θ, st, traj; mse_weight = 0.0, nll_weight = 1.0, static = true)
-
-Run the dEKF over one trajectory and return the mean per-step loss
-`nll_weight * NLL(innovations) + mse_weight * ‖x̂ - x_true‖²`.
-
-`traj` is a NamedTuple with fields `x0`, `P0`, `U`, `Z` (vectors of vectors) and
-optionally `X` (ground-truth states, required when `mse_weight > 0`).
-`static = true` runs the filter on `SVector`/`SMatrix` (recommended for small states,
-roughly n ≤ 20); `static = false` uses heap arrays.
-The loop accumulates a scalar instead of mutating arrays, so Zygote can differentiate it.
-"""
-function filter_loss(f::DEKF, θ, st, traj; mse_weight = 0.0, nll_weight = 1.0, static::Bool = true)
-    mse_weight > 0 && !haskey(traj, :X) && throw(ArgumentError("mse_weight > 0 requires ground truth traj.X"))
-    return _filter_loss(f, θ, st, traj, _dims(f, static)..., mse_weight, nll_weight)
-end
-
-function _filter_loss(f::DEKF, θ, st, traj, nd, md, cd, mse_weight, nll_weight)
-    Q0, R0 = noise_covariances(f, θ)
-    Q, R = _cm(nd, nd, Q0), _cm(md, md, R0)
-    x, P = _cv(nd, traj.x0), _cm(nd, nd, traj.P0)
-    total = zero(eltype(θ))
-    for k in eachindex(traj.Z)
-        out = ekf_step(x, P, _cv(cd, traj.U[k]), _cv(md, traj.Z[k]), f, θ, st, Q, R)
-        x, P = out.x, out.P
-        if nll_weight != 0
-            total += nll_weight * innovation_nll(out.y, out.S)
-        end
-        if mse_weight != 0
-            total += mse_weight * sum(abs2, x - _cv(nd, traj.X[k]))
-        end
+struct DiffEKF{T <: HybridTransition, O <: HybridObservation, QC <: CovarianceParam, RC <: CovarianceParam}
+    transition::T
+    observation::O
+    Q::QC
+    R::RC
+    function DiffEKF(transition::T, observation::O, Q::QC, R::RC) where {T, O, QC, RC}
+        n, m = transition.state_dim, observation.meas_dim
+        dim(Q) == n || throw(DimensionMismatch("Q is $(dim(Q))×$(dim(Q)), but the state has dimension $n"))
+        dim(R) == m || throw(DimensionMismatch("R is $(dim(R))×$(dim(R)), but the measurement has dimension $m"))
+        return new{T, O, QC, RC}(transition, observation, Q, R)
     end
-    return total / length(traj.Z)
+end
+
+function DiffEKF(transition::HybridTransition, observation::HybridObservation;
+                 Q = CholeskyCovariance(transition.state_dim),
+                 R = DiagonalCovariance(observation.meas_dim))
+    return DiffEKF(transition, observation, Q, R)
+end
+
+state_dim(ekf::DiffEKF) = ekf.transition.state_dim
+meas_dim(ekf::DiffEKF) = ekf.observation.meas_dim
+
+function Base.show(io::IO, ekf::DiffEKF)
+    net(x) = x === nothing ? "physics" : "physics + $(nameof(typeof(x)))"
+    print(io, "DiffEKF(n = ", state_dim(ekf), ", m = ", meas_dim(ekf),
+          ", f: ", net(ekf.transition.net), ", h: ", net(ekf.observation.net),
+          ", Q: ", nameof(typeof(ekf.Q)), ", R: ", nameof(typeof(ekf.R)), ")")
 end
 
 """
-    run_filter(f::DEKF, θ, st, traj; static = true)
+    setup(rng, ekf::DiffEKF; q_std = 0.1, r_std = 0.1) -> (θ, st)
 
-Non-differentiable convenience rollout that records the filtered estimates.
-Returns `(; X̂, P̂, innovations, S)` as vectors (of `Vector`s / `Matrix`es) over time.
+Initialise the learnable parameters `θ::ComponentArray` (fields `f`, `h`, `q`, `r`)
+and the (non-learnable) Lux states `st = (f = ..., h = ...)`. `q_std`/`r_std` set the
+initial noise standard deviations (scalars or per-channel vectors).
 """
-function run_filter(f::DEKF, θ, st, traj; static::Bool = true)
-    return _run_filter(f, θ, st, traj, _dims(f, static)...)
+function setup(rng::AbstractRNG, ekf::DiffEKF; q_std = 0.1, r_std = 0.1)
+    ps_f, st_f = init_net(rng, ekf.transition.net)
+    ps_h, st_h = init_net(rng, ekf.observation.net)
+    θ = ComponentArray(
+        f = ps_f,
+        h = ps_h,
+        q = init_covariance_params(ekf.Q, q_std),
+        r = init_covariance_params(ekf.R, r_std),
+    )
+    return θ, (f = st_f, h = st_h)
+end
+setup(ekf::DiffEKF; kwargs...) = setup(Random.default_rng(), ekf; kwargs...)
+
+"""
+    noise_covariances(ekf, θ) -> (Q, R)
+"""
+noise_covariances(ekf::DiffEKF, θ) = (covariance(ekf.Q, θ.q), covariance(ekf.R, θ.r))
+
+"""
+    ekf_step(ekf, x, P, u, z, dt, θ, st[, Q, R]) -> (x_post, P_post, nll)
+
+One differentiable predict–update cycle. `nll` is the innovation negative
+log-likelihood of `z`. If `z === nothing`, the step only predicts and `nll = 0`.
+Pass precomputed `Q, R` (from [`noise_covariances`](@ref)) when calling in a loop,
+so they are built only once.
+"""
+function ekf_step(ekf::DiffEKF, x, P, u, z, dt, θ, st,
+                  Q = covariance(ekf.Q, θ.q), R = covariance(ekf.R, θ.r))
+    return _ekf_step(ekf, x, P, u, z, dt, bind_nets(ekf, θ, st)..., Q, R)
 end
 
-function _run_filter(f::DEKF, θ, st, traj, nd, md, cd)
-    Q0, R0 = noise_covariances(f, θ)
-    Q, R = _cm(nd, nd, Q0), _cm(md, md, R0)
-    x, P = _cv(nd, traj.x0), _cm(nd, nd, traj.P0)
-    X̂, P̂, Y, S = Vector{Float64}[], Matrix{Float64}[], Vector{Float64}[], Matrix{Float64}[]
-    for k in eachindex(traj.Z)
-        out = ekf_step(x, P, _cv(cd, traj.U[k]), _cv(md, traj.Z[k]), f, θ, st, Q, R)
-        x, P = out.x, out.P
-        push!(X̂, Vector(x)); push!(P̂, Matrix(P)); push!(Y, Vector(out.y)); push!(S, Matrix(out.S))
+"""
+    bind_nets(ekf, θ, st) -> (f_net, h_net)
+
+Bind the process and sensor networks to their parameters (see `bind_net`). Rollouts
+do this once, outside the time loop.
+"""
+bind_nets(ekf::DiffEKF, θ, st) =
+    (bind_net(ekf.transition.net, θ.f, st.f), bind_net(ekf.observation.net, θ.h, st.h))
+
+function _ekf_step(ekf::DiffEKF, x, P, u, z, dt, fnet, hnet, Q, R)
+    x_pred, F = _transition_and_jacobian(ekf.transition, x, u, dt, fnet)
+    P_pred = covariance_predict(F, P, Q)
+    z === nothing && return x_pred, P_pred, zero(eltype(P_pred))
+    z_pred, H = _observation_and_jacobian(ekf.observation, x_pred, hnet)
+    y = ekf.observation.residual(z, z_pred)
+    return kalman_update(x_pred, P_pred, y, H, R)
+end
+
+"""
+    FilterResult
+
+Output of [`run_filter`](@ref). Each field is a vector over time steps:
+
+* `x`, `P`: filtered means and covariances (`P` is empty when
+  `store_covariances = false`)
+* `y`, `S`: innovations and innovation covariances (`nothing` where there was no
+  measurement)
+* `nll`: per-step innovation negative log-likelihood
+"""
+struct FilterResult{T}
+    x::Vector{Vector{T}}
+    P::Vector{Matrix{T}}
+    y::Vector{Union{Nothing, Vector{T}}}
+    S::Vector{Union{Nothing, Matrix{T}}}
+    nll::Vector{T}
+end
+
+Base.length(r::FilterResult) = length(r.x)
+
+"""
+    run_filter(ekf, θ, st, traj::Trajectory; store_covariances = true) -> FilterResult
+
+Run the filter over a trajectory and collect estimates and innovation diagnostics.
+This is for evaluation, not for differentiation; use [`trajectory_loss`](@ref) to
+train. Set `store_covariances = false` to save memory on long trajectories.
+"""
+function run_filter(ekf::DiffEKF, θ, st, traj; store_covariances::Bool = true)
+    Q, R = noise_covariances(ekf, θ)
+    T = promote_type(eltype(θ), eltype(traj.x0))
+    N = length(traj)
+    xs = Vector{Vector{T}}(undef, N)
+    Ps = store_covariances ? Vector{Matrix{T}}(undef, N) : Matrix{T}[]
+    ys = Vector{Union{Nothing, Vector{T}}}(nothing, N)
+    Ss = Vector{Union{Nothing, Matrix{T}}}(nothing, N)
+    nlls = zeros(T, N)
+    x, P = Vector{T}(traj.x0), Matrix{T}(traj.P0)
+    fnet, hnet = bind_nets(ekf, θ, st)
+    for k in 1:N
+        xp, F = _transition_and_jacobian(ekf.transition, x, traj.U[k], traj.dt, fnet)
+        P = covariance_predict(F, P, Q)
+        z = traj.Z[k]
+        if z === nothing
+            x = xp
+        else
+            zp, H = _observation_and_jacobian(ekf.observation, xp, hnet)
+            y = ekf.observation.residual(z, zp)
+            x, P, nlls[k], c = _kalman_update(xp, P, y, H, R)
+            ys[k], Ss[k] = y, c.S
+        end
+        xs[k] = x
+        store_covariances && (Ps[k] = P)
     end
-    return (; X̂, P̂, innovations = Y, S)
-end
-
-"""
-    state_rmse(X̂, X; idx = :)
-
-Root-mean-square error between estimated and true state sequences, over components `idx`.
-"""
-function state_rmse(X̂, X; idx = Colon())
-    return sqrt(sum(sum(abs2, (x̂ .- x)[idx]) for (x̂, x) in zip(X̂, X)) / length(X))
+    return FilterResult{T}(xs, Ps, ys, Ss, nlls)
 end

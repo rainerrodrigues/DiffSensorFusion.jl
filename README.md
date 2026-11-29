@@ -1,210 +1,115 @@
 # DiffSensorFusion.jl
 
-[![CI](https://github.com/rainerrodrigues/DiffSensorFusion.jl/actions/workflows/CI.yml/badge.svg?branch=main)](https://github.com/rainerrodrigues/DiffSensorFusion.jl/actions/workflows/CI.yml)
+[![CI](https://github.com/rainerrodrigues/DiffSensorFusion.jl/actions/workflows/ci.yml/badge.svg)](https://github.com/rainerrodrigues/DiffSensorFusion.jl/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-dev-blue.svg)](https://rainerrodrigues.github.io/DiffSensorFusion.jl/dev/)
+[![codecov](https://codecov.io/gh/rainerrodrigues/DiffSensorFusion.jl/graph/badge.svg)](https://codecov.io/gh/rainerrodrigues/DiffSensorFusion.jl)
+[![Aqua QA](https://raw.githubusercontent.com/JuliaTesting/Aqua.jl/master/badge.svg)](https://github.com/JuliaTesting/Aqua.jl)
 
 A differentiable Extended Kalman Filter (dEKF) for hybrid physics + neural sensor fusion
-in Julia. Known kinematics are augmented with learnable Lux residual networks. The noise
-covariances `Q` and `R` are learned through a Cholesky parameterisation, and the whole
-filter is trained end to end with Zygote.
+in Julia. Known kinematics and sensor models are augmented with `Lux.jl` residual
+networks. The noise covariances `Q` and `R` are learned through positive-definite
+parameterisations, and the whole predict–update recursion is trained end to end with
+Zygote.
+
+```
+x⁺ = f_physics(x, u, dt) + NN_θ([x; u])        F = ∂f/∂x  (ForwardDiff / analytic MLP)
+z  = h_physics(x)        + NN_φ(x)              H = ∂h/∂x
+Q  = L_q L_qᵀ + ϵI,   R = Diagonal(softplus(r)² + ϵ)        loss → Zygote (outer)
+```
 
 ## Quick start
 
 ```julia
-using DiffSensorFusion, Random, LinearAlgebra
-rng, dt = Xoshiro(0), 0.05
+using DiffSensorFusion, DiffSensorFusion.Synthetic, Random
 
-model = DEKF(
-    HybridTransition(double_integrator, 4, 2, dt; nn = residual_mlp(6, 4)),  # x⁺ = f_phys + NN
-    HybridObservation(range_bearing, 4, 2; residual = AngleResidual(2));    # known sensor, bearing wrapped
-    R = CovarianceParam(2; diagonal = true))                                # independent channels
+rng = Xoshiro(0)
+ekf = DiffEKF(
+    HybridTransition(Synthetic.nominal_step, 4; net = build_residual_net(6, 4)),
+    HybridObservation(Synthetic.range_bearing(Synthetic.BEACON), 2; residual = AngleResidual(2)),
+)
+θ0, st = setup(rng, ekf; q_std = 0.05, r_std = [0.5, 0.05])   # θ0.f, θ0.h, θ0.q, θ0.r
 
-θ, st = init_params(rng, model; Q0 = 1e-3, R0 = Diagonal([0.05, 0.005]))
-data  = [simulate(rng; T = 200, dt) for _ in 1:16]       # (; x0, P0, U, Z, X)
+data = [Synthetic.simulate(rng; T = 200) for _ in 1:8]          # Vector{Trajectory}
+spec = FilterLoss(nll_weight = 1.0, mse_weight = 10.0)           # mse_weight = 0 → self-supervised
 
-θ, losses = train(model, θ, st, data; window = 50, maxiters = 400, lr = 3e-3, mse_weight = 1.0)
-est = run_filter(model, θ, st, data[1])                   # est.X̂, est.P̂, est.innovations
-Q, R = noise_covariances(model, θ)
+θ, history = train(ekf, θ0, st, data; loss = spec, iters = 600, window = 50,
+                   optimizer = OptimiserChain(ClipNorm(10.0), Adam(3e-3)))
+
+result = run_filter(ekf, θ, st, data[1])   # result.x, .P, .y, .S, .nll
 ```
 
-## Design notes
-
-- **Jacobians and nested AD.** Each model is split into a parameter-free physics part and an
-  optional network. The physics Jacobian comes from `value_and_jacobian`, which has its own
-  forward-over-forward `rrule`, so Zygote never traces the physics code. For a network that is a
-  `Chain` of biased `Dense` layers (activations `identity`, `tanh`, `sigmoid`, `relu`, `softplus`,
-  or their `_fast` variants), `mlp_value_and_jacobian` carries the input-Jacobian forward
-  alongside the activations. Its hand-written `rrule` backpropagates through both in a single
-  reverse sweep. Any other Lux layer falls back to `ForwardDiff.jacobian` on a
-  `StatefulLuxLayer`, which Lux rewrites into forward-over-reverse (`fast_jacobian_supported(nn)`
-  tells you which path a network takes). Taking `ForwardDiff.jacobian` of a plain closure that captures the
-  network weights would **silently drop** the gradient that reaches them through `F`. The tests
-  check that gradient against ForwardDiff.
-- **StaticArrays.** `filter_loss(...; static = true)` (the default) and `run_filter` run the
-  loop on `SVector`/`SMatrix`. Sizes come from the types of `x` and `z`, so `ekf_step` is
-  type-stable, and the physics-only filter allocates almost nothing. Write physics functions
-  with `x[SA[1, 2]]`-style indexing so they return `SVector`s (see `double_integrator`).
-- **Noise covariances.** `Q` and `R` take any `AbstractCovParam`. All of them stay positive
-  definite under unconstrained gradient steps.
-  - `CovarianceParam(n)`: full `LLᵀ + ϵI`, where `L` has a softplus diagonal.
-  - `CovarianceParam(n; diagonal = true)`: independent channels.
-  - `ScalarCovariance(n)`: one shared variance, `σ²I`.
-  - `StructuredCovariance(G; noise)`: `G Σw Gᵀ` with a fixed `G` and a learned driving-noise
-    covariance `Σw`. `white_acceleration_noise(dt)` builds it for `[position; velocity]` states,
-    and `driving_noise(f.Q, θ.q)` reads the learned `Σw`.
-- **Numerics.** Joseph-form covariance update, explicit symmetrisation, and a Kalman gain from
-  a linear solve (no `inv`).
-- **Losses.** `filter_loss` mixes the innovation NLL `½(log det S + yᵀS⁻¹y)` (self-supervised)
-  with a state MSE (supervised), using `nll_weight` and `mse_weight`.
-- **Training.** Optimization.jl with `ClipNorm` + `Adam`. The covariance parameters get a
-  larger learning rate (`cov_lr_scale = 10` by default). They are in log-like units and
-  usually start an order of magnitude or more from the truth, while Adam moves each parameter
-  by at most about `lr` per step. With a single learning rate, Q and R are still drifting
-  when training stops. Each iteration averages the loss over `batchsize` trajectories
-  (default 1), each optionally cut to a random window for truncated backprop. Raise
-  `batchsize` when some parameters only weakly affect the likelihood (noise variances): with a
-  single window, gradient noise swamps their small gradient. Each window starts from the
-  filter's own estimate (`x`, `P`) just before it, computed with the current parameters
-  (`warmstart = :filter`), so windows work without ground truth.
-- **Angular measurements.** The innovation is `residual(z, z_pred)` on the observation model.
-  `AngleResidual(idx)` wraps the chosen components to (-π, π]. Without it, a bearing that crosses
-  ±π looks like a 2π error and the filter diverges.
-
-## Example and tests
-
-```bash
-julia --project=. -t auto examples/train_drag.jl
-julia --project=. examples/identify_drag.jl
-julia --project=. -t auto examples/benchmark.jl
-julia --project=. -e 'using Pkg; Pkg.test()'
-```
-
-Requires Julia 1.10 or newer. The test suite includes gradient checks against ForwardDiff and
-[Aqua.jl](https://github.com/JuliaTesting/Aqua.jl) package-quality checks (method ambiguities,
-type piracy, stale dependencies, compat bounds). It passes on Julia 1.10 (LTS) and 1.13, each
-from a clean checkout with freshly resolved dependencies.
-
-### Continuous integration
-
-`.github/workflows/` contains:
-
-- **CI.yml**: runs the tests on Julia LTS and the latest release (Linux), plus the latest
-  release on macOS and Windows, with 2 threads. It also runs `examples/identify_drag.jl` as a
-  smoke test.
-- **CompatHelper.yml**: weekly pull requests that widen `[compat]` when dependencies release new
-  major versions.
-- **Dependabot** (`.github/dependabot.yml`): keeps the workflow actions up to date.
-
-On the synthetic quadratic-drag benchmark (double-integrator prior, range–bearing sensor),
-test RMSE was 0.98 for the physics-only filter, 0.40 after learning only Q/R
-(self-supervised), and 0.31 for the trained hybrid dEKF. The learned R is
-[0.0094, 0.000398], against a true value of [0.01, 0.0004]. RMSE varies a lot with the
-random seed: the hybrid ranged from 0.26 to 0.42 over 4 seeds, so single-run differences
-under about ±0.05 are noise.
-
-Calibrated noise estimates don't automatically mean lower RMSE. When the dynamics model is
-wrong, the Q and R that best explain the innovations differ from the ones that minimise state
-error. Over 4 seeds, the Q/R-only physics filter (no drag term) had a mean RMSE of 0.46 with
-`cov_lr_scale = 10`, versus 0.40 with `cov_lr_scale = 1`, where R stayed inflated about 4×.
-The hybrid was unchanged within noise (0.34 vs 0.33).
-
-## Learnable physical parameters (grey-box identification)
-
-When you know the model's form but not its constants, make the constants learnable instead
-of asking a network to rediscover the physics:
+Optimization.jl solvers work through a package extension:
 
 ```julia
-drag_model(x, u, dt, p) = drag_dynamics(x, u, dt; c = p.c)
-f = DEKF(HybridTransition(drag_model, 4, 2, dt; nn = nothing, params = (c = 0.05,), positive = (:c,)),
-         HybridObservation(range_bearing, 4, 2; residual = AngleResidual(2)))
-θ, st = init_params(rng, f)
-θ, _ = train(f, θ, st, sensor_only_data; window = 50, maxiters = 300, lr = 3e-3)
-physical_params(f, θ).transition.c
+using Optimization, OptimizationOptimisers
+prob = optimization_problem(ekf, θ0, st, data; loss = spec)
+sol  = solve(prob, OptimiserChain(ClipNorm(10.0), Adam(1e-3)); maxiters = 300)
 ```
 
-- With `params`, the physics function takes a final argument, `physics(x, u, dt, p)`. The
-  observation model works the same way, `h(x, p)`, for sensor biases or beacon positions.
-- `positive` keeps the named parameters positive through a softplus.
-- Values are stored unconstrained in `θ.f.phys` / `θ.h.phys`; `physical_params` returns them in
-  physical units.
-- `value_and_jacobian_p` has its own `rrule` that differentiates both the prediction and its
-  Jacobian with respect to `p` in forward mode, so Zygote never traces the physics code.
-- Physical parameters get a larger learning rate (`phys_lr_scale = 10`). Without it, `c` only
-  moved from 0.05 to 0.10 in 300 iterations.
+## Features
 
-From sensor data only (`examples/identify_drag.jl`: white-acceleration Q, batches of 8,
-600 iterations), everything is recovered:
-
-- drag coefficient 0.05 → 0.304 (true 0.3)
-- R = [0.01, 0.0004] (exact to 3 significant figures)
-- acceleration variance σa² = 0.12 (true 0.09)
-
-Test RMSE is 0.098, about 3× better than the black-box residual network (0.31), and both NEES
-(0.87) and NIS (1.02) are consistent.
-
-**Why structured Q matters.** A free 4×4 Q (10 parameters) is only weakly identifiable from
-range and bearing measurements. With the same budget it ended with position entries about 60×
-too large and NEES underconfident:
-
-| Same data, 900 iterations, batch 8 | Full Q (10 params) | White-acceleration Q (1 param) | True |
-|---|---|---|---|
-| Drag `c` | 0.293 | 0.302 | 0.3 |
-| Test RMSE | 0.101 | 0.098 | |
-| NEES ratio | 0.70, underconfident | 0.88, consistent | 1 |
-| Q diagonal | 8.6e-6, 8.9e-6, 6.1e-4, 5.9e-4 | 1.7e-7, 1.7e-7, 2.7e-4, 2.7e-4 | 1.4e-7, 1.4e-7, 2.2e-4, 2.2e-4 |
-
-Even a 1-parameter Q needs enough training. The likelihood is nearly flat in σa² (going from
-0.09 to 0.4 changes the per-step loss by 0.014), so with one window per step and 300
-iterations, σa² stalled near 0.4. Mini-batches and about 600 iterations fix that.
-
-## Consistency checks
-
-`consistency_report(f, θ, st, trajs)` runs the filter on many trajectories and tests whether
-its covariances match its actual errors (Bar-Shalom §5.4):
-
-- **NIS** `yᵀS⁻¹y ~ χ²(m)` needs only sensor data.
-- **NEES** `eᵀP⁻¹e ~ χ²(n)` needs ground truth.
-
-At each step it averages over runs, checks the two-sided χ² acceptance region, and reports
-`:consistent`, `:overconfident` (covariance too small) or `:underconfident` (too large).
-`nis`, `nees`, `consistency_test` and `chi2_quantile` are exported for custom analyses.
-
-On a linear-Gaussian system with the true Q and R, both tests read consistent (NEES 3.90 vs 4,
-NIS 2.01 vs 2); scaling R by 0.1 or 10 is flagged in the right direction. On the drag example
-(8 test runs, first 20 steps skipped):
-
-| Filter | NEES (expect 4) | NIS (expect 2) |
-|---|---|---|
-| Physics only, untuned Q/R | 39.0, overconfident | 1.56, underconfident |
-| Physics only, learned Q/R | 2.93, underconfident | 2.30, consistent |
-| Hybrid, trained | 3.10, underconfident (borderline) | 2.08, consistent |
-
-Two lessons:
-- **NIS alone can mislead.** The untuned filter's innovations look roughly fine while its state
-  covariance is about 10× too small. Unmodeled dynamics can stay hidden from the innovations.
-- **Training on the innovation likelihood calibrates the innovations, not the state errors.**
-  Both trained filters pass NIS. Their state covariance errs on the cautious side, because Q is
-  inflated to cover the unmodeled drag (learned velocity Q ≈ 0.01, true 2.25e-4).
-
-Check NEES whenever ground truth is available, even for a few runs.
+- **Correct nested AD.** The common `ForwardDiff.jacobian(x -> f(x, θ), x)` pattern
+  silently drops the Jacobian's dependence on the network weights under Zygote. Here,
+  physics Jacobians have their own second-order rrule, and networks use an analytic
+  layer-by-layer Jacobian (`AnalyticMLP`) or Lux's nested-AD-safe path (`NestedADNet`).
+  End-to-end gradients are tested against finite differences.
+- **Fast, lean gradients.** The covariance prediction and Joseph-form measurement
+  update have hand-written adjoints, with one Cholesky factorisation per step. Network
+  weights are bound once per rollout, and measurement data is non-differentiable.
+- **Gradient checkpointing** (`checkpoint = c`) for long trajectories: peak memory
+  scales with `T/c + c` instead of `T`.
+- **Robust training.** Inputs are validated. Non-finite or non-positive-definite steps
+  are skipped. Gradient norms are clipped by default.
+- Missing measurements (`nothing`) for multi-rate sensors, angle-wrapped innovations
+  (`AngleResidual`), truncated-BPTT windows that are views, and innovation-NLL
+  (self-supervised) or state-MSE (supervised) losses.
 
 ## Performance
 
-From `julia --project=. examples/benchmark.jl` (state dim 4, T = 200 steps, 1 thread):
+`julia --project benchmark/filter.jl`: a 200-step rollout, state n = 4, measurement
+m = 2, MLP 6→32→32→4, on CPU.
 
-| Model | Forward | Zygote gradient |
-|---|---|---|
-| Physics only, original heap arrays | 1.64 ms | 335 ms |
-| Physics only, static + physics `rrule` | 0.04 ms | 47 ms |
-| Hybrid, original (Lux nested AD on `[x; u]`) | 2.98 ms | 601 ms |
-| Hybrid, static + Lux nested AD for the network | 1.6 ms | 356 ms |
-| Hybrid, static + hand-written MLP `rrule` | 2.1 ms | 92 ms |
+| Model | Loss [ms] | Gradient [ms] | Gradient allocations [MiB] |
+| --- | --- | --- | --- |
+| physics only | 0.8 | 10 | 7 |
+| physics + `AnalyticMLP` | 1.4 | 30 | 30 |
+| physics + `NestedADNet` | 2.3 | 268 | 247 |
 
-The training example went from 3 min 41 s to 1 min 9 s with identical results. The fast MLP
-path needs no extra threads. Networks that use the Lux fallback still benefit from `-t auto`.
+v0.1 needed 325 ms and 262 MiB for the same hybrid gradient.
 
-## Roadmap
+## Example
 
-- Hand-written Jacobian rules for more layer types (e.g. `gelu`, no-bias `Dense`)
-- Differentiable UKF (sigma points + `cholesky` pullback, no nested AD)
-- Continuous–discrete EKF with `OrdinaryDiffEq` + `SciMLSensitivity` for asynchronous sensors
-- Benchmark the linear case against `DifferenceEquations.jl`; Enzyme backend
+`julia --project examples/drag_tracking.jl` learns unmodelled aerodynamic drag for a
+point mass tracked by a range–bearing sensor. Held-out results (5 trajectories × 300
+steps; the example runs in about 75 s on CPU, down from about 7 minutes in v0.1):
+
+| Model | pos RMSE [m] | vel RMSE [m/s] |
+| --- | --- | --- |
+| Nominal EKF (physics, hand-picked Q/R) | 0.468 | 0.682 |
+| Learned-noise EKF (physics, trained Q/R) | 0.226 | 0.399 |
+| **Hybrid dEKF** (physics + residual net, trained Q/R) | **0.207** | **0.256** |
+
+## Development
+
+```bash
+julia --project -e 'using Pkg; Pkg.test()'      # tests, including Aqua
+julia --project benchmark/filter.jl             # benchmark
+julia --project=docs docs/make.jl               # docs (needs a git checkout)
+pip install pre-commit && pre-commit install    # the lint checks CI runs
+```
+
+CI (`.github/workflows`) runs the tests on Julia 1.10, 1.11 and the latest release
+(Linux, and macOS for the latest) with Codecov coverage, an example smoke test, the
+benchmark (reported in the job summary), pre-commit lint, JET static analysis, CodeQL
+for the workflows, Documenter docs, CompatHelper, TagBot, and Dependabot with
+auto-merge for minor updates.
+
+## Not yet implemented
+
+A differentiable UKF, a continuous–discrete EKF with `OrdinaryDiffEq` +
+`SciMLSensitivity`, `StaticArrays` for allocation-free small filters, an Enzyme
+backend, and a benchmark against `DifferenceEquations.jl`.
+
+## License
+
+MIT

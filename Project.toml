@@ -1,6 +1,6 @@
 name = "DiffSensorFusion"
-uuid = "7d3b6c2e-4f1a-4b8e-9c55-2a1f0e8d9b31"
-version = "0.1.0"
+uuid = "8f3c2a71-4b6e-4d2f-9a1c-5e7b3d9f0a12"
+version = "0.2.0"
 authors = ["Rainer Rodrigues"]
 
 [deps]
@@ -11,38 +11,38 @@ LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Lux = "b2108857-7c20-44ae-9111-449ecde12c47"
 NNlib = "872c559c-99b0-510c-b3b7-b6c96a88d5cd"
 Optimisers = "3bd65402-5787-11e9-1adc-39752487f4e2"
-Optimization = "7f7a1694-90dd-40f0-9382-eb1efda571ba"
-OptimizationOptimisers = "42dfb2eb-d2b4-4451-abcd-913932933ac1"
-Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
-SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
-StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
-Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 Zygote = "e88e6eb3-aa80-5325-afca-941959d7151f"
 
+[weakdeps]
+Optimization = "7f7a1694-90dd-40f0-9382-eb1efda571ba"
+
+[extensions]
+DiffSensorFusionOptimizationExt = "Optimization"
+
 [compat]
-Aqua = "0.8.19"
-ChainRulesCore = "1.26.8"
-ComponentArrays = "0.15.50"
-ForwardDiff = "1.5.0"
-LinearAlgebra = "1.10"
-Lux = "1.32.2"
-NNlib = "0.9.60"
-Optimisers = "0.4.11"
-Optimization = "5.9.1"
-OptimizationOptimisers = "0.3.26"
-Printf = "1.10"
-Random = "1.10"
-SpecialFunctions = "2.9.2"
-StaticArrays = "1.9.25"
-Statistics = "1.10"
-Test = "1.10"
-Zygote = "0.7.18"
+Aqua = "0.8"
+ChainRulesCore = "1.23"
+ComponentArrays = "0.15"
+ForwardDiff = "0.10.36, 1"
+LinearAlgebra = "1"
+Lux = "1"
+NNlib = "0.9"
+Optimisers = "0.3, 0.4"
+Optimization = "4, 5"
+OptimizationOptimisers = "0.3"
+PrecompileTools = "1"
+Random = "1"
+Test = "1"
+Zygote = "0.6.70, 0.7"
 julia = "1.10"
 
 [extras]
 Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
+Optimization = "7f7a1694-90dd-40f0-9382-eb1efda571ba"
+OptimizationOptimisers = "42dfb2eb-d2b4-4451-abcd-913932933ac1"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Aqua", "Test"]
+test = ["Aqua", "Optimization", "OptimizationOptimisers", "Test"]

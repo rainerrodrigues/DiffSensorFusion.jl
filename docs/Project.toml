@@ -1,0 +1,9 @@
+[deps]
+DiffSensorFusion = "8f3c2a71-4b6e-4d2f-9a1c-5e7b3d9f0a12"
+Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
+
+[sources]
+DiffSensorFusion = {path = "/home/rainer/HybridKalman"}
+
+[compat]
+Documenter = "1"

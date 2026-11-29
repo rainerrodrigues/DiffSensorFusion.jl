@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # Cancel superseded runs on the same branch / PR (but never on main)
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Julia ${{ matrix.julia-version }} - ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1.10 is the oldest Julia DiffSensorFusion supports (Project.toml [compat])
+        julia-version: ['1.10', '1.11', '1']
+        os: [ubuntu-latest]
+        include:
+          - julia-version: '1'
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.julia-version }}
+      - uses: julia-actions/cache@v3
+      - uses: julia-actions/julia-buildpkg@v1
+      - uses: julia-actions/julia-runtest@v1
+      - uses: julia-actions/julia-processcoverage@v1
+      - uses: codecov/codecov-action@v7
+        with:
+          files: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
+          # Fail loudly on main (where the secret is available); forks can't see it
+          fail_ci_if_error: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+  examples:
+    # Runs the end-to-end example with few iterations, to catch API drift
+    name: Examples smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+      - uses: julia-actions/julia-buildpkg@v1
+      - name: Run the drag-tracking example
+        run: julia --project examples/drag_tracking.jl
+        env:
+          DSF_EXAMPLE_ITERS: '20'
+
+  benchmark:
+    # Forward and gradient cost of a 200-step rollout, for each network type.
+    # Reported in the job summary; it doesn't fail the build.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+      - uses: julia-actions/julia-buildpkg@v1
+      - name: Run the filter benchmark
+        run: |
+          julia --project benchmark/filter.jl | tee bench.txt
+          { echo '### Filter benchmark'; echo '```'; cat bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  lint:
+    # The same generic checks as .pre-commit-config.yaml (whitespace, line
+    # endings, YAML/TOML syntax, merge markers, large files)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+      - name: pre-commit
+        run: |
+          pip install pre-commit
+          pre-commit run --all-files --show-diff-on-failure
+
+  jet:
+    # Static analysis: fails when JET finds possible errors (undefined names,
+    # calls that can't dispatch, nothing-related mistakes). Pinned to 1.12
+    # because JET tracks Julia's compiler internals and lags new releases.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.12'
+      - uses: julia-actions/cache@v3
+      - name: Run JET
+        run: |
+          julia -e '
+            using Pkg
+            Pkg.activate(temp = true)
+            Pkg.develop(path = pwd()); Pkg.add("JET")
+            using JET, DiffSensorFusion
+            r = JET.report_package(DiffSensorFusion; target_modules = (DiffSensorFusion,), toplevel_logger = nothing)
+            show(stdout, MIME"text/plain"(), r)
+            isempty(JET.get_reports(r)) || exit(1)'
