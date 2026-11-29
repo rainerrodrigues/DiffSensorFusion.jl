@@ -64,7 +64,20 @@ Q, R = noise_covariances(model, θ)
   `batchsize` when some parameters only weakly affect the likelihood (noise variances): with a
   single window, gradient noise swamps their small gradient. Each window starts from the
   filter's own estimate (`x`, `P`) just before it, computed with the current parameters
-  (`warmstart = :filter`), so windows work without ground truth.
+  (`warmstart = :filter`), so windows work without ground truth. The batch's gradients are
+  computed in parallel on Julia's threads (`threaded = true`), with results identical to the
+  serial computation. Steps with a NaN/Inf loss or gradient are skipped and counted; training
+  warns about them at the end and stops with an explanation after `max_nonfinite` (10) in a row.
+- **Missing measurements.** A reading that is `nothing` or contains NaN counts as missing: the
+  filter only predicts at that step, and the loss has no likelihood term for it. `run_filter`
+  reports NaN innovations there, and the consistency checks skip them. A measurement with some
+  NaN components is treated as missing entirely. `simulate(...; dropout = p)` generates data with
+  missing readings. With 30% dropout, grey-box training still recovers the drag coefficient
+  (0.301, true 0.3).
+- **Input validation.** `filter_loss`, `run_filter` and `train` check every trajectory first
+  (`validate_trajectory`). Mismatched lengths, wrong dimensions, missing fields, and NaN/Inf in
+  `x0`, `P0`, `U` or `X` produce one-line errors that name the field and step, e.g.
+  `U has 10 steps but Z has 40`.
 - **Angular measurements.** The innovation is `residual(z, z_pred)` on the observation model.
   `AngleResidual(idx)` wraps the chosen components to (-π, π]. Without it, a bearing that crosses
   ±π looks like a 2π error and the filter diverges.
@@ -73,7 +86,7 @@ Q, R = noise_covariances(model, θ)
 
 ```bash
 julia --project=. -t auto examples/train_drag.jl
-julia --project=. examples/identify_drag.jl
+julia --project=. -t auto examples/identify_drag.jl
 julia --project=. -t auto examples/benchmark.jl
 julia --project=. -e 'using Pkg; Pkg.test()'
 ```
@@ -199,11 +212,21 @@ From `julia --project=. examples/benchmark.jl` (state dim 4, T = 200 steps, 1 th
 | Hybrid, static + Lux nested AD for the network | 1.6 ms | 356 ms |
 | Hybrid, static + hand-written MLP `rrule` | 2.1 ms | 92 ms |
 
-The training example went from 3 min 41 s to 1 min 9 s with identical results. The fast MLP
-path needs no extra threads. Networks that use the Lux fallback still benefit from `-t auto`.
+The training example went from 3 min 41 s to 1 min 9 s with identical results.
+
+**Training with threads.** Batch gradients run in parallel. For the grey-box model with
+batches of 8 windows, 60 iterations took 7.66 s on 1 thread and 1.80 s on 8 threads (4.3×),
+with identical parameters and losses. Start Julia with `-t auto` for training.
+
+Where the remaining time goes: the grey-box forward pass takes 0.07 ms per 200 steps, while
+its Zygote gradient takes 53 ms and allocates about 161 KiB per step. That overhead comes from
+Zygote recording each operation, not from the 4×4 arithmetic. A hand-written adjoint for the
+filter step is the next big speed and memory win (see Roadmap).
 
 ## Roadmap
 
+- Hand-written adjoint for the EKF step (cut Zygote overhead and per-step memory)
+- Multiple sensors at different rates (builds on missing-measurement support)
 - Hand-written Jacobian rules for more layer types (e.g. `gelu`, no-bias `Dense`)
 - Differentiable UKF (sigma points + `cholesky` pullback, no nested AD)
 - Continuous–discrete EKF with `OrdinaryDiffEq` + `SciMLSensitivity` for asynchronous sensors

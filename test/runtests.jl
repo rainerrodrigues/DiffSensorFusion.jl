@@ -374,6 +374,88 @@ using Zygote, ForwardDiff
         @test_throws ArgumentError train(sm, θs, sts, trajs; maxiters = 1, batchsize = 0, verbose = false)
     end
 
+    @testset "trajectory validation" begin
+        good = simulate(Xoshiro(1); T = 20, dt)
+        @test validate_trajectory(model, good) === nothing
+        msg(t) = try
+            filter_loss(model, θ0, st, t); ""
+        catch e
+            sprint(showerror, e)
+        end
+        @test occursin("U has 10 steps but Z has 20", msg(merge(good, (; U = good.U[1:10]))))
+        @test occursin("X has 5 steps", msg(merge(good, (; X = good.X[1:5]))))
+        @test occursin("x0 has length 3", msg(merge(good, (; x0 = good.x0[1:3]))))
+        @test occursin("P0 is (3, 3)", msg(merge(good, (; P0 = Matrix(1.0I, 3, 3)))))
+        @test occursin("Z[7] has length 3", msg(merge(good, (; Z = [k == 7 ? [1.0, 2, 3] : z for (k, z) in enumerate(good.Z)]))))
+        @test occursin("U[4] has length 1", msg(merge(good, (; U = [k == 4 ? [1.0] : u for (k, u) in enumerate(good.U)]))))
+        @test occursin("U[4] contains NaN", msg(merge(good, (; U = [k == 4 ? [NaN, 0] : u for (k, u) in enumerate(good.U)]))))
+        @test occursin("X[2] contains NaN", msg(merge(good, (; X = [k == 2 ? fill(NaN, 4) : x for (k, x) in enumerate(good.X)]))))
+        @test occursin("Z[3] contains Inf", msg(merge(good, (; Z = [k == 3 ? [Inf, 0] : z for (k, z) in enumerate(good.Z)]))))
+        @test occursin("missing field `P0`", msg((; good.x0, good.U, good.Z)))
+        @test occursin("no steps", msg(merge(good, (; U = Vector{Float64}[], Z = Vector{Float64}[], X = Vector{Float64}[]))))
+        @test_throws DimensionMismatch run_filter(model, θ0, st, merge(good, (; U = good.U[1:10])))
+        @test_throws ArgumentError train(model, θ0, st, [(; good.x0, good.P0, good.U, good.Z)]; mse_weight = 1.0, maxiters = 1, verbose = false)
+        @test_throws ArgumentError train(model, θ0, st, []; maxiters = 1, verbose = false)
+    end
+
+    @testset "missing measurements" begin
+        @test is_missing_measurement(nothing) && is_missing_measurement([1.0, NaN]) && !is_missing_measurement([1.0, 2.0])
+        @test simulate(Xoshiro(1); T = 30, dt).Z == simulate(Xoshiro(1); T = 30, dt, dropout = 0.0).Z
+        md = simulate(Xoshiro(4); T = 30, dt, dropout = 0.3)
+        nmiss = count(isnothing, md.Z)
+        @test 0 < nmiss < 30
+        nanform = merge(md, (; Z = [z === nothing ? [NaN, NaN] : z for z in md.Z]))
+        θm = θ0 .+ 0.05 .* randn(Xoshiro(8), length(θ0))
+        @test filter_loss(model, θm, st, md; mse_weight = 1.0) ≈ filter_loss(model, θm, st, nanform; mse_weight = 1.0)
+        for static in (true, false)
+            Lm(t) = filter_loss(model, t, st, md; mse_weight = 1.0, static)
+            @test isfinite(Lm(θm))
+            @test isapprox(Zygote.gradient(Lm, θm)[1], ForwardDiff.gradient(Lm, θm); rtol = 1e-7, atol = 1e-10)
+        end
+        # a missing step is exactly a predict-only step
+        Q, R = noise_covariances(model, θm)
+        k = findfirst(isnothing, md.Z)
+        out = ekf_step(md.x0, md.P0, md.U[k], nothing, model, θm, st, Q, R)
+        xp, Pp = predict_step(md.x0, md.P0, md.U[k], model, θm, st, Q)
+        @test out.x == xp && out.P == Pp && out.y === nothing && out.S === nothing
+        r = run_filter(model, θm, st, md)
+        @test count(y -> all(isnan, y), r.innovations) == nmiss
+        @test all(x -> all(isfinite, x), r.X̂)
+        # consistency checks skip missing NIS samples
+        rep = consistency_report(model, θm, st, [simulate(Xoshiro(s); T = 30, dt, dropout = 0.3) for s in 1:6])
+        @test rep.nis.missing > 0 && rep.nees.missing == 0 && isfinite(rep.nis.mean)
+        @test length(rep.nis.bounds_per_step) == 30
+        ct = consistency_test([1.0 NaN; 2.0 3.0; NaN NaN], 1)
+        @test ct.steps == 2 && ct.missing == 3 && ct.per_step[1] == 1.0 && ct.per_step[2] == 2.5 && isnan(ct.per_step[3])
+        @test ct.mean ≈ 2.0
+        @test_throws ArgumentError consistency_test(fill(NaN, 2, 2), 1)
+    end
+
+    @testset "threaded batches and non-finite guard" begin
+        trajs = [simulate(Xoshiro(s); T = 40, dt) for s in 1:4]
+        θt = θ0 .+ 0.02 .* randn(Xoshiro(5), length(θ0))
+        args = (; maxiters = 6, lr = 1e-3, window = 20, batchsize = 4, mse_weight = 1.0, verbose = false)
+        θa, la = train(model, θt, st, trajs; args..., threaded = true, rng = Xoshiro(3))
+        θb, lb = train(model, θt, st, trajs; args..., threaded = false, rng = Xoshiro(3))
+        @test θa == θb && la == lb      # identical regardless of threading
+
+        # physics that returns NaN for a sentinel control value: those steps are skipped
+        sentinel(x, u, dt) = u[1] == 1234.0 ? fill(NaN, 4) : double_integrator(x, u, dt)
+        nf = DEKF(HybridTransition(sentinel, 4, 2, dt; nn = nothing), HybridObservation(range_bearing, 4, 2; residual = AngleResidual(2)))
+        θn, stn = init_params(Xoshiro(0), nf)
+        poisoned = merge(trajs[1], (; U = fill([1234.0, 0.0], 40)))
+        θs, ls = @test_logs (:warn, r"Skipped \d+ of \d+ steps") match_mode = :any train(
+            nf, θn, stn, [trajs[2], poisoned]; maxiters = 20, max_nonfinite = 100, rng = Xoshiro(1), verbose = false)
+        @test all(isfinite, θs) && any(!isfinite, ls) && any(isfinite, ls)
+        @test_throws ErrorException train(nf, θn, stn, [poisoned]; maxiters = 20, max_nonfinite = 3, verbose = false)
+        err = try
+            train(nf, θn, stn, [poisoned]; maxiters = 20, max_nonfinite = 3, verbose = false); ""
+        catch e
+            sprint(showerror, e)
+        end
+        @test occursin("3 consecutive steps", err)
+    end
+
     @testset "cov_lr_scale speeds up only the covariance parameters" begin
         trajs = [simulate(Xoshiro(s); T = 30, dt) for s in 1:2]
         moved(k) = begin

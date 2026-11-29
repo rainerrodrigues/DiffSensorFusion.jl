@@ -31,31 +31,41 @@ nees(X̂, P̂, X) = [dot(x̂ - x, P \ (x̂ - x)) for (x̂, P, x) in zip(X̂, P̂
 """
     nis(innovations, S) -> Vector
 
-Normalised innovation squared per step: `yᵀ S⁻¹ y`.
+Normalised innovation squared per step: `yᵀ S⁻¹ y` (NaN at steps with a missing measurement).
 """
-nis(Y, S) = [dot(y, s \ y) for (y, s) in zip(Y, S)]
+nis(Y, S) = [any(isnan, y) ? NaN : dot(y, s \ y) for (y, s) in zip(Y, S)]
 
 """
     consistency_test(samples, dim; α = 0.05, tol = 0.05)
 
 Monte-Carlo consistency test on a matrix of NEES or NIS values (`T` steps × `N` runs) for a
-quantity of dimension `dim`. Returns a NamedTuple:
+quantity of dimension `dim`. NaN entries (e.g. NIS at a missing measurement) are ignored:
+each step averages only the runs that have a value there, with χ² bounds for that count.
+Returns a NamedTuple:
 
-- `mean`: average over all steps and runs; `expected = dim`; `ratio = mean / dim`
-- `per_step`: the run-average at each step; `bounds`: its two-sided `1-α` acceptance region
-- `frac_in_bounds`: fraction of steps whose run-average lies inside `bounds`
+- `mean`: average over all finite samples; `expected = dim`; `ratio = mean / dim`
+- `per_step`: the run-average at each step (NaN where no run has a value)
+- `bounds`: the two-sided `1-α` acceptance region for a step where all `N` runs have values;
+  `bounds_per_step` gives each step's region for its own count
+- `frac_in_bounds`: fraction of steps (with any value) whose average lies inside its region
 - `verdict`: `:consistent` if `frac_in_bounds ≥ 1 - α - tol`, otherwise `:overconfident`
   (`ratio > 1`, covariance too small) or `:underconfident` (`ratio < 1`, too large)
+- `runs`, `steps` (steps with at least one value), `missing` (number of NaN samples)
 """
 function consistency_test(samples::AbstractMatrix, dim::Integer; α = 0.05, tol = 0.05)
     T, N = size(samples)
-    per_step = vec(sum(samples; dims = 2)) ./ N
-    bounds = (chi2_quantile(N * dim, α / 2) / N, chi2_quantile(N * dim, 1 - α / 2) / N)
-    frac = count(e -> bounds[1] <= e <= bounds[2], per_step) / T
-    μ = sum(samples) / length(samples)
+    ok = .!isnan.(samples)
+    counts = vec(sum(ok; dims = 2))
+    any(>(0), counts) || throw(ArgumentError("no finite samples to test"))
+    region(n) = (chi2_quantile(n * dim, α / 2) / n, chi2_quantile(n * dim, 1 - α / 2) / n)
+    per_step = [c == 0 ? NaN : sum(samples[k, ok[k, :]]) / c for (k, c) in enumerate(counts)]
+    bounds_per_step = [c == 0 ? (NaN, NaN) : region(c) for c in counts]
+    valid = findall(>(0), counts)
+    frac = count(k -> bounds_per_step[k][1] <= per_step[k] <= bounds_per_step[k][2], valid) / length(valid)
+    μ = sum(samples[ok]) / count(ok)
     verdict = frac >= 1 - α - tol ? :consistent : (μ > dim ? :overconfident : :underconfident)
-    return (; mean = μ, expected = dim, ratio = μ / dim, per_step, bounds,
-            frac_in_bounds = frac, verdict, α, runs = N, steps = T)
+    return (; mean = μ, expected = dim, ratio = μ / dim, per_step, bounds = region(N), bounds_per_step,
+            frac_in_bounds = frac, verdict, α, runs = N, steps = length(valid), missing = count(!, ok))
 end
 
 """
