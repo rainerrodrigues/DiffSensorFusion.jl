@@ -382,8 +382,9 @@ using Zygote, ForwardDiff
         catch e
             sprint(showerror, e)
         end
-        @test occursin("U has 10 steps but Z has 20", msg(merge(good, (; U = good.U[1:10]))))
-        @test occursin("X has 5 steps", msg(merge(good, (; X = good.X[1:5]))))
+        @test occursin("Z has 20 steps but U has 10", msg((; good.x0, good.P0, U = good.U[1:10], good.Z)))
+        @test occursin("X has 20 steps but U has 10", msg(merge(good, (; U = good.U[1:10]))))
+        @test occursin("X has 5 steps but U has 20", msg(merge(good, (; X = good.X[1:5]))))
         @test occursin("x0 has length 3", msg(merge(good, (; x0 = good.x0[1:3]))))
         @test occursin("P0 is (3, 3)", msg(merge(good, (; P0 = Matrix(1.0I, 3, 3)))))
         @test occursin("Z[7] has length 3", msg(merge(good, (; Z = [k == 7 ? [1.0, 2, 3] : z for (k, z) in enumerate(good.Z)]))))
@@ -454,6 +455,95 @@ using Zygote, ForwardDiff
             sprint(showerror, e)
         end
         @test occursin("3 consecutive steps", err)
+    end
+
+    @testset "multi-sensor fusion" begin
+        pos(x) = x[SA[1, 2]]
+        biased_pos(x, p) = x[SA[1, 2]] .+ SVector(p.bx, p.by)
+        tm = HybridTransition(double_integrator, 4, 2, dt; nn = residual_mlp(6, 4; hidden = 8))
+        beacon = HybridObservation(range_bearing, 4, 2; residual = AngleResidual(2))
+        gps = HybridObservation(biased_pos, 4, 2; params = (bx = 0.0, by = 0.0))
+
+        # construction and parameter layout
+        mf = DEKF(tm, (beacon = beacon, gps = gps); Q = white_acceleration_noise(dt),
+                  R = (gps = ScalarCovariance(2), beacon = CovarianceParam(2; diagonal = true)))  # any order
+        @test is_multisensor(mf) && !is_multisensor(model)
+        @test sensor_names(mf) == (:beacon, :gps) && keys(mf.R) == (:beacon, :gps)
+        @test meas_dim(mf) == (beacon = 2, gps = 2) && sensor_names(model) === nothing
+        θm, stm = init_params(Xoshiro(0), mf; Q0 = 0.1, R0 = (beacon = Diagonal([0.01, 4e-4]), gps = 0.09))
+        @test keys(θm.h) == (:beacon, :gps) && keys(θm.r) == (:beacon, :gps)
+        @test noise_covariances(mf, θm)[2].gps ≈ 0.09I && noise_covariances(mf, θm)[2].beacon ≈ Diagonal([0.01, 4e-4])
+        @test physical_params(mf, θm).observation == (beacon = nothing, gps = (bx = 0.0, by = 0.0))
+        @test init_params(Xoshiro(0), mf; R0 = 0.5)[1].r.gps ≈ init_cov_vec(ScalarCovariance(2), 0.5)
+        @test_throws ArgumentError DEKF(tm, (beacon = beacon, gps = gps); R = (beacon = CovarianceParam(2),))
+        @test_throws DimensionMismatch DEKF(tm, (beacon = beacon, gps = gps); R = (beacon = CovarianceParam(3), gps = CovarianceParam(2)))
+        @test_throws ArgumentError DEKF(tm, NamedTuple())
+        @test_throws ArgumentError DEKF(tm, (a = beacon, b = 1))
+
+        # gradients through sequential updates with sensors at different rates
+        mtr = simulate_multisensor(Xoshiro(1); T = 30, dt, beacon_every = 5, gps_every = 2)
+        @test count(!isnothing, mtr.Z.beacon) == 6 && count(!isnothing, mtr.Z.gps) == 15
+        θp = θm .+ 0.03 .* randn(Xoshiro(2), length(θm))
+        for static in (true, false)
+            Lm(t) = filter_loss(mf, t, stm, mtr; mse_weight = 1.0, static)
+            gz = Zygote.gradient(Lm, θp)[1]
+            @test isapprox(gz, ForwardDiff.gradient(Lm, θp); rtol = 1e-7, atol = 1e-10)
+            @test gz.h.gps.phys.bx != 0 && all(!iszero, gz.r.beacon)
+        end
+        @test filter_loss(mf, θp, stm, merge(mtr, (; Z = (gps = mtr.Z.gps, beacon = mtr.Z.beacon)))) ==
+              filter_loss(mf, θp, stm, mtr)          # sensor order in the data doesn't matter
+
+        # run_filter / consistency / windows report per sensor
+        r = run_filter(mf, θp, stm, mtr)
+        @test keys(r.innovations) == (:beacon, :gps) && count(y -> all(isnan, y), r.innovations.beacon) == 24
+        rep = consistency_report(mf, θp, stm, [simulate_multisensor(Xoshiro(s); T = 30, dt) for s in 1:4])
+        @test keys(rep.nis) == (:beacon, :gps) && rep.nees !== nothing
+        io = IOBuffer(); print_consistency(io, rep); out = String(take!(io))
+        @test occursin("NIS[beacon]", out) && occursin("NIS[gps]", out)
+        w = random_window(mtr, 10, Xoshiro(4), mf, θp, stm)
+        @test map(length, w.Z) == (beacon = 10, gps = 10) && length(w.U) == 10
+
+        # validation names the sensor
+        msg(t) = try
+            filter_loss(mf, θm, stm, t); ""
+        catch e
+            sprint(showerror, e)
+        end
+        @test occursin("Z has sensors (:beacon,)", msg(merge(mtr, (; Z = (; beacon = mtr.Z.beacon)))))
+        @test occursin("Z.gps has 5 steps", msg(merge(mtr, (; Z = (beacon = mtr.Z.beacon, gps = mtr.Z.gps[1:5])))))
+        @test occursin("Z.gps[2] has length 3", msg(merge(mtr, (; Z = (beacon = mtr.Z.beacon,
+                       gps = [k == 2 ? [1.0, 2, 3] : z for (k, z) in enumerate(mtr.Z.gps)])))))
+        @test occursin("must be a NamedTuple", msg(merge(mtr, (; Z = mtr.Z.beacon))))
+        @test occursin("single sensor", try filter_loss(model, θ0, st, mtr); "" catch e; sprint(showerror, e) end)
+
+        # one sensor in a NamedTuple behaves exactly like the single-sensor API
+        single = DEKF(HybridTransition(double_integrator, 4, 2, dt; nn = nothing), beacon)
+        wrapped = DEKF(HybridTransition(double_integrator, 4, 2, dt; nn = nothing), (b = beacon,))
+        θs1, sts1 = init_params(Xoshiro(0), single; Q0 = 1e-3, R0 = Diagonal([0.01, 4e-4]))
+        θw = ComponentArray(; f = θs1.f, h = (b = θs1.h,), q = θs1.q, r = (b = θs1.r,))
+        trs = simulate(Xoshiro(3); T = 25, dt)
+        @test filter_loss(wrapped, θw, (; f = sts1.f, h = (b = sts1.h,)), merge(trs, (; Z = (b = trs.Z,)))) ≈
+              filter_loss(single, θs1, sts1, trs)
+
+        # linear sensors: sequential updates == one joint update with the stacked sensor
+        lin2 = DEKF(HybridTransition(double_integrator, 4, 2, dt; nn = nothing),
+                    (a = HybridObservation(pos, 4, 2), b = HybridObservation(pos, 4, 2));
+                    Q = white_acceleration_noise(dt), R = (a = CovarianceParam(2), b = CovarianceParam(2)))
+        stacked = DEKF(HybridTransition(double_integrator, 4, 2, dt; nn = nothing),
+                       HybridObservation(x -> vcat(pos(x), pos(x)), 4, 4);
+                       Q = white_acceleration_noise(dt), R = CovarianceParam(4))
+        Ra, Rb = [0.04 0.01; 0.01 0.09], [0.25 -0.05; -0.05 0.16]
+        θ2, st2 = init_params(Xoshiro(0), lin2; Q0 = Diagonal([0.09, 0.09]), R0 = (a = Ra, b = Rb))
+        θj, stj = init_params(Xoshiro(0), stacked; Q0 = Diagonal([0.09, 0.09]),
+                              R0 = [Ra zeros(2, 2); zeros(2, 2) Rb])
+        base = simulate(Xoshiro(6); T = 30, dt)
+        za = [x[1:2] .+ 0.2 .* randn(Xoshiro(k), 2) for (k, x) in enumerate(base.X)]
+        zb = [x[1:2] .+ 0.4 .* randn(Xoshiro(100 + k), 2) for (k, x) in enumerate(base.X)]
+        t2 = (; base.x0, base.P0, base.U, Z = (a = za, b = zb), base.X)
+        tj = (; base.x0, base.P0, base.U, Z = [vcat(a, b) for (a, b) in zip(za, zb)], base.X)
+        r2, rj = run_filter(lin2, θ2, st2, t2), run_filter(stacked, θj, stj, tj)
+        @test r2.X̂ ≈ rj.X̂ && r2.P̂ ≈ rj.P̂
+        @test filter_loss(lin2, θ2, st2, t2) ≈ filter_loss(stacked, θj, stj, tj)   # NLL factorises
     end
 
     @testset "cov_lr_scale speeds up only the covariance parameters" begin

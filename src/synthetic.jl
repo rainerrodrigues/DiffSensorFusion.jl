@@ -60,3 +60,24 @@ function simulate(rng::AbstractRNG; T::Int = 200, dt = 0.05, σ_acc = 0.3,
     x0 = xtrue0 .+ sqrt.(diag(P0)) .* randn(rng, 4)
     return (; x0, P0, U, Z, X)
 end
+
+"""
+    simulate_multisensor(rng; T = 200, dt = 0.05, beacon_every = 5, gps_every = 2,
+                         σ_gps = 0.3, gps_bias = [0.5, -0.3], kwargs...)
+
+Two sensors at different rates on the same simulated target (see [`simulate`](@ref) for the
+dynamics; extra `kwargs` go there):
+
+- `beacon`: range–bearing to the origin (as in `simulate`), every `beacon_every` steps;
+- `gps`: position with a constant bias `gps_bias` plus noise `σ_gps`, every `gps_every` steps.
+
+Returns `(; x0, P0, U, Z = (; beacon, gps), X)`, with `nothing` where a sensor has no reading.
+"""
+function simulate_multisensor(rng::AbstractRNG; T::Int = 200, dt = 0.05, beacon_every::Int = 5,
+                              gps_every::Int = 2, σ_gps = 0.3, gps_bias = [0.5, -0.3], kwargs...)
+    tr = simulate(rng; T, dt, kwargs...)
+    beacon = Union{Nothing, Vector{Float64}}[k % beacon_every == 0 ? tr.Z[k] : nothing for k in 1:T]
+    gps = Union{Nothing, Vector{Float64}}[k % gps_every == 0 ? tr.X[k][1:2] .+ gps_bias .+ σ_gps .* randn(rng, 2) : nothing
+                                          for k in 1:T]
+    return (; tr.x0, tr.P0, tr.U, Z = (; beacon, gps), tr.X)
+end

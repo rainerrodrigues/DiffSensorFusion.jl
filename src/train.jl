@@ -6,7 +6,7 @@ Filtered state estimate and covariance after the first `k` steps of `traj`
 """
 function filter_state_at(f::DEKF, θ, st, traj, k::Int; static::Bool = true)
     k == 0 && return traj.x0, traj.P0
-    sub = (; traj.x0, traj.P0, U = traj.U[1:k], Z = traj.Z[1:k])
+    sub = (; traj.x0, traj.P0, U = traj.U[1:k], Z = _slice(traj.Z, 1:k))
     r = run_filter(f, θ, st, sub; static)
     return r.X̂[end], r.P̂[end]
 end
@@ -25,7 +25,7 @@ The window needs an initial `(x0, P0)` that matches its first step:
 Windows starting at step 1 always use `traj.x0, traj.P0`.
 """
 function random_window(traj, len::Int, rng::AbstractRNG, f::DEKF, θ, st; warmstart::Symbol = :filter)
-    T = length(traj.Z)
+    T = nsteps(traj)
     len >= T && return traj
     s = rand(rng, 1:(T - len + 1))
     r = s:(s + len - 1)
@@ -39,7 +39,7 @@ function random_window(traj, len::Int, rng::AbstractRNG, f::DEKF, θ, st; warmst
     else
         throw(ArgumentError("warmstart must be :filter or :truth, got :$warmstart"))
     end
-    w = (; x0, P0, U = traj.U[r], Z = traj.Z[r])
+    w = (; x0, P0, U = traj.U[r], Z = _slice(traj.Z, r))
     return haskey(traj, :X) ? merge(w, (; X = traj.X[r])) : w
 end
 
@@ -70,6 +70,8 @@ Keyword arguments
 - `rng`, `callback_every = 25`, `verbose = true`
 
 All trajectories are checked with [`validate_trajectory`](@ref) before training starts.
+Returns the parameters after the last iteration (not the iterate with the lowest batch loss,
+which would compare losses on different random batches).
 """
 function train(f::DEKF, θ0, st, trajs::AbstractVector;
                maxiters::Int = 300, lr = 1e-3, clip = 1.0, window = nothing,
@@ -100,7 +102,11 @@ function train(f::DEKF, θ0, st, trajs::AbstractVector;
     scale.q .= cov_lr_scale
     scale.r .= cov_lr_scale
     scale.f.phys .= phys_lr_scale
-    scale.h.phys .= phys_lr_scale
+    if is_multisensor(f)
+        foreach(s -> getproperty(scale.h, s).phys .= phys_lr_scale, sensor_names(f))
+    else
+        scale.h.phys .= phys_lr_scale
+    end
     # Loss and gradient of one batch element, w.r.t. the scaled parameters φ
     element_loss(φ, b) = filter_loss(f, φ .* scale, st, b; mse_weight, nll_weight)
     function element_value_and_grad(φ, b)
@@ -159,7 +165,10 @@ function train(f::DEKF, θ0, st, trajs::AbstractVector;
     optf = OptimizationFunction(loss, AutoZygote(); grad = grad!, fg = fg!)
     prob = OptimizationProblem(optf, θ0 ./ scale)
     opt = OptimiserChain(ClipNorm(clip), Adam(lr))
-    res = solve(prob, opt; maxiters, callback = cb)
+    # save_best = false: Optimization's default returns the iterate with the lowest loss, but
+    # each iteration's loss is on a different random batch, so those losses aren't comparable
+    # and "best" would just be the iterate that drew the easiest batch. Return the final one.
+    res = solve(prob, opt; maxiters, callback = cb, save_best = false)
     skipped[] > 0 && @warn "Skipped $(skipped[]) of $(iter[]) steps because of a NaN/Inf loss or gradient"
     return res.u .* scale, losses
 end
