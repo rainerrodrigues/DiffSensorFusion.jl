@@ -75,17 +75,25 @@ Run the filter on every trajectory and test NIS (always) and NEES (when every tr
 ground truth `X`) with [`consistency_test`](@ref). Trajectories are truncated to the shortest
 length, and the first `burnin` steps are dropped to skip the initial transient.
 
-Returns `(; nis, nees)`; `nees` is `nothing` without ground truth.
-For a meaningful per-step test, use many independent runs (tens or more).
+Returns `(; nis, nees)`; `nees` is `nothing` without ground truth. For a multi-sensor filter,
+`nis` is a NamedTuple with one test per sensor (each sensor's innovations have their own
+dimension and their own missing steps). For a meaningful per-step test, use many independent
+runs (tens or more).
 """
 function consistency_report(f::DEKF, θ, st, trajs::AbstractVector; burnin::Int = 0,
                             α = 0.05, tol = 0.05, static::Bool = true)
-    T = minimum(length(tr.Z) for tr in trajs)
+    T = minimum(nsteps(tr) for tr in trajs)
     burnin < T || throw(ArgumentError("burnin ($burnin) must be shorter than the trajectories ($T)"))
     steps = (burnin + 1):T
     runs = [run_filter(f, θ, st, tr; static) for tr in trajs]
-    NIS = reduce(hcat, [nis(r.innovations, r.S)[steps] for r in runs])
-    nis_res = consistency_test(NIS, meas_dim(f); α, tol)
+    nis_test(innov, S, m) = consistency_test(reduce(hcat, [nis(innov(r), S(r))[steps] for r in runs]), m; α, tol)
+    nis_res = if is_multisensor(f)
+        names = sensor_names(f)
+        NamedTuple{names}(map(s -> nis_test(r -> getproperty(r.innovations, s), r -> getproperty(r.S, s),
+                                            meas_dim(f)[s]), names))
+    else
+        nis_test(r -> r.innovations, r -> r.S, meas_dim(f))
+    end
     nees_res = nothing
     if all(tr -> haskey(tr, :X), trajs)
         NEES = reduce(hcat, [nees(r.X̂, r.P̂, tr.X)[steps] for (r, tr) in zip(runs, trajs)])
@@ -101,9 +109,16 @@ One-line-per-metric summary of a [`consistency_report`](@ref).
 """
 print_consistency(report; label = "") = print_consistency(stdout, report; label)
 function print_consistency(io::IO, report; label = "")
-    for (name, r) in (("NEES", report.nees), ("NIS", report.nis))
+    rows = Any[("NEES", report.nees)]
+    if report.nis isa NamedTuple && !haskey(report.nis, :verdict)     # one NIS test per sensor
+        append!(rows, [("NIS[$s]", report.nis[s]) for s in keys(report.nis)])
+    else
+        push!(rows, ("NIS", report.nis))
+    end
+    w = maximum(length(first(r)) for r in rows)
+    for (name, r) in rows
         r === nothing && continue
-        @printf(io, "%s%-4s mean %.2f (expect %d, ratio %.2f)  %3.0f%% of steps in %.0f%% region → %s\n",
-                label, name, r.mean, r.expected, r.ratio, 100r.frac_in_bounds, 100(1 - r.α), r.verdict)
+        @printf(io, "%s%s mean %.2f (expect %d, ratio %.2f)  %3.0f%% of steps in %.0f%% region → %s\n",
+                label, rpad(name, w), r.mean, r.expected, r.ratio, 100r.frac_in_bounds, 100(1 - r.α), r.verdict)
     end
 end

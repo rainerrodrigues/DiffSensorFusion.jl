@@ -60,9 +60,11 @@ Q, R = noise_covariances(model, θ)
   usually start an order of magnitude or more from the truth, while Adam moves each parameter
   by at most about `lr` per step. With a single learning rate, Q and R are still drifting
   when training stops. Each iteration averages the loss over `batchsize` trajectories
-  (default 1), each optionally cut to a random window for truncated backprop. Raise
-  `batchsize` when some parameters only weakly affect the likelihood (noise variances): with a
-  single window, gradient noise swamps their small gradient. Each window starts from the
+  (default 1), each optionally cut to a random window for truncated backprop. Raising
+  `batchsize` reduces gradient noise, which helps parameters that only weakly affect the
+  likelihood, such as noise variances. `train` returns the parameters after the last iteration;
+  Optimization.jl's default `save_best` is turned off, because it compares losses on different
+  random batches and would return whichever iterate drew the easiest batch. Each window starts from the
   filter's own estimate (`x`, `P`) just before it, computed with the current parameters
   (`warmstart = :filter`), so windows work without ground truth. The batch's gradients are
   computed in parallel on Julia's threads (`threaded = true`), with results identical to the
@@ -87,6 +89,7 @@ Q, R = noise_covariances(model, θ)
 ```bash
 julia --project=. -t auto examples/train_drag.jl
 julia --project=. -t auto examples/identify_drag.jl
+julia --project=. -t auto examples/fuse_sensors.jl
 julia --project=. -t auto examples/benchmark.jl
 julia --project=. -e 'using Pkg; Pkg.test()'
 ```
@@ -108,17 +111,18 @@ from a clean checkout with freshly resolved dependencies.
 - **Dependabot** (`.github/dependabot.yml`): keeps the workflow actions up to date.
 
 On the synthetic quadratic-drag benchmark (double-integrator prior, range–bearing sensor),
-test RMSE was 0.98 for the physics-only filter, 0.40 after learning only Q/R
+test RMSE was 0.98 for the physics-only filter, 0.41 after learning only Q/R
 (self-supervised), and 0.31 for the trained hybrid dEKF. The learned R is
-[0.0094, 0.000398], against a true value of [0.01, 0.0004]. RMSE varies a lot with the
-random seed: the hybrid ranged from 0.26 to 0.42 over 4 seeds, so single-run differences
-under about ±0.05 are noise.
+[0.0095, 0.00041], against a true value of [0.01, 0.0004]. RMSE varies with the random seed
+(the hybrid ranged from 0.25 to 0.31 over 4 seeds), so single-run differences under a few
+hundredths are noise.
 
-Calibrated noise estimates don't automatically mean lower RMSE. When the dynamics model is
-wrong, the Q and R that best explain the innovations differ from the ones that minimise state
-error. Over 4 seeds, the Q/R-only physics filter (no drag term) had a mean RMSE of 0.46 with
-`cov_lr_scale = 10`, versus 0.40 with `cov_lr_scale = 1`, where R stayed inflated about 4×.
-The hybrid was unchanged within noise (0.34 vs 0.33).
+Over those 4 seeds, the covariance learning-rate boost (`cov_lr_scale = 10`) recovered R on
+every seed, while `cov_lr_scale = 1` left it inflated 3.4–3.6×. It also lowered the hybrid's
+mean RMSE from 0.318 to 0.286 (better on all 4 seeds). The physics-only filter learning only
+Q/R did slightly worse with calibrated R (mean 0.422 vs 0.404, worse on 3 of 4 seeds). When
+the dynamics model is wrong (no drag term), the Q and R that best explain the innovations aren't
+the ones that minimise state error.
 
 ## Learnable physical parameters (grey-box identification)
 
@@ -141,33 +145,80 @@ physical_params(f, θ).transition.c
   physical units.
 - `value_and_jacobian_p` has its own `rrule` that differentiates both the prediction and its
   Jacobian with respect to `p` in forward mode, so Zygote never traces the physics code.
-- Physical parameters get a larger learning rate (`phys_lr_scale = 10`). Without it, `c` only
-  moved from 0.05 to 0.10 in 300 iterations.
+- Physical parameters get a larger learning rate (`phys_lr_scale = 10`). In 300 iterations, `c`
+  went from 0.05 to 0.13 without it and to 0.31 with it (true 0.3).
 
 From sensor data only (`examples/identify_drag.jl`: white-acceleration Q, batches of 8,
 600 iterations), everything is recovered:
 
-- drag coefficient 0.05 → 0.304 (true 0.3)
-- R = [0.01, 0.0004] (exact to 3 significant figures)
-- acceleration variance σa² = 0.12 (true 0.09)
+- drag coefficient 0.05 → 0.296 (true 0.3)
+- R = [0.0098, 0.00040] (true [0.01, 0.0004])
+- acceleration variance σa² = 0.11 (true 0.09)
 
 Test RMSE is 0.098, about 3× better than the black-box residual network (0.31), and both NEES
-(0.87) and NIS (1.02) are consistent.
+(0.88) and NIS (1.03) are consistent.
 
 **Why structured Q matters.** A free 4×4 Q (10 parameters) is only weakly identifiable from
-range and bearing measurements. With the same budget it ended with position entries about 60×
-too large and NEES underconfident:
+range and bearing measurements. With the same budget it ended with position entries 24–150×
+too large and failed the NEES test:
 
 | Same data, 900 iterations, batch 8 | Full Q (10 params) | White-acceleration Q (1 param) | True |
 |---|---|---|---|
-| Drag `c` | 0.293 | 0.302 | 0.3 |
-| Test RMSE | 0.101 | 0.098 | |
-| NEES ratio | 0.70, underconfident | 0.88, consistent | 1 |
-| Q diagonal | 8.6e-6, 8.9e-6, 6.1e-4, 5.9e-4 | 1.7e-7, 1.7e-7, 2.7e-4, 2.7e-4 | 1.4e-7, 1.4e-7, 2.2e-4, 2.2e-4 |
+| Drag `c` | 0.301 | 0.302 | 0.3 |
+| Test RMSE | 0.099 | 0.098 | |
+| NEES ratio | 1.26, overconfident | 0.87, consistent | 1 |
+| Q diagonal | 3.4e-6, 2.1e-5, 1.6e-4, 1.8e-4 | 1.8e-7, 1.8e-7, 2.8e-4, 2.8e-4 | 1.4e-7, 1.4e-7, 2.2e-4, 2.2e-4 |
 
-Even a 1-parameter Q needs enough training. The likelihood is nearly flat in σa² (going from
-0.09 to 0.4 changes the per-step loss by 0.014), so with one window per step and 300
-iterations, σa² stalled near 0.4. Mini-batches and about 600 iterations fix that.
+The likelihood is nearly flat in σa² (going from 0.09 to 0.4 changes the per-step loss by
+0.014), so mini-batches help. With one window per step, σa² was 0.14 after 300 iterations and
+0.095 after 600; with batches of 8 it was 0.12 after 300, already passing the NEES test.
+
+## Multi-sensor fusion
+
+Pass a NamedTuple of observation models, one per sensor, and give the data one measurement
+vector per sensor. Each vector has `nothing` at steps where that sensor has no reading, so
+sensors can run at different rates:
+
+```julia
+biased_gps(x, p) = x[SA[1, 2]] .+ SVector(p.bx, p.by)
+f = DEKF(transition,
+         (beacon = HybridObservation(range_bearing, 4, 2; residual = AngleResidual(2)),
+          gps    = HybridObservation(biased_gps, 4, 2; params = (bx = 0.0, by = 0.0)));
+         Q = white_acceleration_noise(dt; isotropic = true),
+         R = (beacon = CovarianceParam(2; diagonal = true), gps = ScalarCovariance(2)))
+θ, st = init_params(rng, f; R0 = (beacon = Diagonal([0.05, 0.005]), gps = 1.0))
+traj = (; x0, P0, U, Z = (beacon = [...], gps = [...]))   # any sensor order
+```
+
+- Each step predicts once, then updates with every sensor that has a reading, one after
+  another. With independent sensor noise and linear models this matches a single joint update
+  exactly; the tests check this, including the likelihood.
+- Each sensor has its own `R`, innovation function and learnable parameters, in `θ.h.<name>`
+  and `θ.r.<name>`. `physical_params`, `run_filter` and `consistency_report` report per sensor,
+  e.g. `NIS[gps]`.
+- A single-sensor model behaves exactly as before.
+
+**Example** (`examples/fuse_sensors.jl`): a range–bearing beacon every 5th step plus a GPS-like
+position sensor every 2nd step with an unknown bias of (0.5, −0.3). From sensor data only, the
+fused filter recovers:
+
+| Quantity | Learned | True |
+|---|---|---|
+| Drag `c` | 0.295 | 0.3 |
+| GPS bias | (0.516, −0.295) | (0.5, −0.3) |
+| Acceleration variance σa² | 0.084 | 0.09 |
+| GPS variance | 0.088 | 0.09 |
+| Beacon R diagonal | [0.0101, 0.00043] | [0.01, 0.0004] |
+
+NEES (0.94), NIS for the beacon (0.96) and NIS for the GPS (1.03) are all consistent.
+
+| Test RMSE | Beacon only | GPS only | Fused |
+|---|---|---|---|
+| | 0.131 | 5.65 | **0.120** |
+
+GPS alone can't identify its bias: a constant offset looks the same as the target being
+somewhere else. During training the bias wandered to (5.95, 1.24), which is why its RMSE is so
+large. The beacon is what makes the bias observable.
 
 ## Consistency checks
 
@@ -188,15 +239,16 @@ NIS 2.01 vs 2); scaling R by 0.1 or 10 is flagged in the right direction. On the
 | Filter | NEES (expect 4) | NIS (expect 2) |
 |---|---|---|
 | Physics only, untuned Q/R | 39.0, overconfident | 1.56, underconfident |
-| Physics only, learned Q/R | 2.93, underconfident | 2.30, consistent |
-| Hybrid, trained | 3.10, underconfident (borderline) | 2.08, consistent |
+| Physics only, learned Q/R | 3.00, underconfident | 1.95, consistent |
+| Hybrid, trained | 4.53, consistent | 2.11, consistent |
 
 Two lessons:
 - **NIS alone can mislead.** The untuned filter's innovations look roughly fine while its state
   covariance is about 10× too small. Unmodeled dynamics can stay hidden from the innovations.
-- **Training on the innovation likelihood calibrates the innovations, not the state errors.**
-  Both trained filters pass NIS. Their state covariance errs on the cautious side, because Q is
-  inflated to cover the unmodeled drag (learned velocity Q ≈ 0.01, true 2.25e-4).
+- **Training on the innovation likelihood calibrates the innovations, not necessarily the state
+  errors.** Both trained filters pass NIS. The physics-only filter, which can't represent the
+  drag, ends up cautious (NEES 0.75) because Q is inflated to cover it. The hybrid, whose network
+  learns the drag, passes both tests.
 
 Check NEES whenever ground truth is available, even for a few runs.
 
@@ -226,7 +278,6 @@ filter step is the next big speed and memory win (see Roadmap).
 ## Roadmap
 
 - Hand-written adjoint for the EKF step (cut Zygote overhead and per-step memory)
-- Multiple sensors at different rates (builds on missing-measurement support)
 - Hand-written Jacobian rules for more layer types (e.g. `gelu`, no-bias `Dense`)
 - Differentiable UKF (sigma points + `cholesky` pullback, no nested AD)
 - Continuous–discrete EKF with `OrdinaryDiffEq` + `SciMLSensitivity` for asynchronous sensors
