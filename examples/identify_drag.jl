@@ -2,7 +2,7 @@
 Grey-box system identification: learn the drag coefficient inside the physics model,
 together with Q and R, from sensor data alone (no ground truth).
 
-    julia --project=. examples/identify_drag.jl
+    julia --project=. -t auto examples/identify_drag.jl
 
 Same data as examples/train_drag.jl. There, a residual network has to learn the missing
 drag force; here the model already has the right structure, `-c‖v‖v`, and only the

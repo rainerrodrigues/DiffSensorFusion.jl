@@ -31,6 +31,7 @@ include("covariance.jl")
 include("jacobians.jl")
 include("models.jl")
 include("mlp_jacobian.jl")
+include("trajectory.jl")
 include("ekf.jl")
 include("train.jl")
 include("consistency.jl")
@@ -44,6 +45,7 @@ export state_dim, meas_dim
 export static_vec, static_mat, dense, value_and_jacobian, value_and_jacobian_p, BoundControl
 export transition_and_jacobian, observation_and_jacobian
 export fast_jacobian_supported, mlp_value_and_jacobian, nn_value_and_jacobian, lux_nn_value_and_jacobian
+export is_missing_measurement, validate_trajectory, predict_step
 export ekf_step, innovation_nll, filter_loss, run_filter, state_rmse
 export filter_state_at, random_window, train
 export chi2_quantile, nees, nis, consistency_test, consistency_report, print_consistency
