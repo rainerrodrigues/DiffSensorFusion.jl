@@ -147,7 +147,7 @@ using Zygote, ForwardDiff
         @test isapprox(gz, ForwardDiff.gradient(L, θ); rtol = 1e-8, atol = 1e-12)
     end
 
-    @testset "fast MLP Jacobian rrule matches Lux nested AD" begin
+    @testset "fast MLP Jacobian rrule matches the generic fallback" begin
         r = Xoshiro(11)
         for acts in ((tanh, tanh), (sigmoid, softplus), (relu, NNlib.tanh_fast), (NNlib.sigmoid_fast, identity))
             nn = Chain(Dense(6 => 7, acts[1]), Dense(7 => 5, acts[2]), Dense(5 => 4))
@@ -171,7 +171,33 @@ using Zygote, ForwardDiff
         @test !fast_jacobian_supported(Dense(2 => 2))
     end
 
-    @testset "unsupported networks fall back to Lux nested AD" begin
+    @testset "generic fallback rrule for any Lux layer" begin
+        r = Xoshiro(21)
+        for nn in (Chain(Dense(6 => 5, gelu), Dense(5 => 4)),
+                   Chain(Dense(6 => 5, swish; use_bias = false), Dense(5 => 4)),
+                   Chain(SkipConnection(Dense(6 => 6, tanh), +), Dense(6 => 4)))
+            @test !fast_jacobian_supported(nn)
+            ps, stn = Lux.setup(r, nn)
+            ps = ComponentArray(f64(ps)) .+ 0.1 .* randn(r, Lux.parameterlength(nn))
+            x, u, W, w = randn(r, 4), randn(r, 2), randn(r, 4, 4), randn(r, 4)
+            L(p, x) = (o = lux_nn_value_and_jacobian(nn, x, u, p, stn); dot(w, o[1]) + sum(W .* o[2]) + sum(abs2, o[2]))
+            y, J = lux_nn_value_and_jacobian(nn, x, u, ps, stn)
+            @test J ≈ ForwardDiff.jacobian(z -> first(nn(vcat(z, u), ps, stn)), x)
+            gz = Zygote.gradient(L, ps, x)
+            @test gz[1] ≈ ForwardDiff.gradient(p -> L(p, x), ps)
+            @test gz[2] ≈ ForwardDiff.gradient(z -> L(ps, z), x)
+            gs = Zygote.gradient(z -> L(ps, z), SVector{4}(x))[1]
+            @test gs isa SVector{4} && gs ≈ gz[2]
+            # only one of the two outputs used
+            @test Zygote.gradient(p -> sum(lux_nn_value_and_jacobian(nn, x, u, p, stn)[2]), ps)[1] ≈
+                  ForwardDiff.gradient(p -> sum(lux_nn_value_and_jacobian(nn, x, u, p, stn)[2]), ps)
+            x6 = randn(r, 6)        # without a control, the network sees x alone
+            Lh(p) = (o = lux_nn_value_and_jacobian(nn, x6, nothing, p, stn); sum(o[1]) + sum(abs2, o[2]))
+            @test Zygote.gradient(Lh, ps)[1] ≈ ForwardDiff.gradient(Lh, ps)
+        end
+    end
+
+    @testset "unsupported networks fall back to the generic rrule in the filter" begin
         fb = DEKF(HybridTransition(double_integrator, 4, 2, dt; nn = Chain(Dense(6 => 5, gelu), Dense(5 => 4))),
                   HybridObservation(range_bearing, 4, 2))
         θf, stf = init_params(Xoshiro(2), fb)

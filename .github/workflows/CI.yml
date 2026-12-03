@@ -42,7 +42,7 @@ jobs:
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1
         env:
-          # Lux's nested-AD fallback spawns tasks; run tests multithreaded as users would
+          # train() computes batch gradients on threads; test that path as users would run it
           JULIA_NUM_THREADS: 2
 
   examples:

@@ -5,7 +5,7 @@ Differentiable Extended Kalman Filter (dEKF) for hybrid physics + neural sensor 
 Known kinematics are augmented with learnable Lux residual networks, and the noise
 covariances Q and R are learned through a Cholesky parameterisation. Training is
 end-to-end through the whole filter with Zygote (outer, reverse mode) and ForwardDiff
-(inner Jacobians), using Lux's nested-AD support.
+(inner Jacobians), with hand-written rules for differentiating through the Jacobians.
 """
 module DiffSensorFusion
 

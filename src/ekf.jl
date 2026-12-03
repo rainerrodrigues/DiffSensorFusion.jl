@@ -14,8 +14,8 @@ Works with plain `Vector`/`Matrix` or with `SVector`/`SMatrix` (`x::SVector{n}`,
 and `z`, so the static path is type-stable and the matrix algebra is allocation-free.
 
 Physics Jacobians use [`value_and_jacobian`](@ref); network Jacobians use
-`ForwardDiff.jacobian` on a `StatefulLuxLayer`, which Lux turns into correct nested AD
-under an outer Zygote pass.
+[`nn_value_and_jacobian`](@ref). Both have hand-written rrules, so an outer Zygote pass
+differentiates correctly through the Jacobians.
 
 Returns a NamedTuple `(x, P, x_pred, P_pred, y, S)`.
 """

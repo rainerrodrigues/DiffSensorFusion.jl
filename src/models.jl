@@ -1,9 +1,11 @@
 #=
-Transition and observation models are Lux layers. This matters for nested AD:
-when `ForwardDiff.jacobian` is called on a `StatefulLuxLayer` inside a Zygote
-pass, Lux rewrites it to forward-over-reverse and propagates gradients to the
-layer parameters. A plain closure that captures parameters would instead have
-those gradients silently dropped by Zygote's ForwardDiff rule.
+Transition and observation models are Lux layers. Their Jacobians are needed inside
+the filter, and the outer reverse pass must differentiate *through* those Jacobians
+with respect to the network parameters. The package does this with its own rrules
+(`value_and_jacobian[_p]` for physics, `mlp_value_and_jacobian` and
+`lux_nn_value_and_jacobian` for networks). Note that calling `ForwardDiff.jacobian`
+on a plain closure that captures the parameters inside Zygote would silently drop
+those gradients.
 =#
 
 """
@@ -152,7 +154,7 @@ ChainRulesCore.@non_differentiable _angle_mask(::Any, ::Any)
     BoundControl(model, u)
 
 Lux wrapper that fixes the control `u`, turning a network on `[x; u]` into a function of
-`x` alone so its Jacobian is `n×n` (and Lux's nested-AD rule still applies).
+`x` alone so its Jacobian is `n×n`.
 """
 struct BoundControl{M, U} <: Lux.AbstractLuxWrapperLayer{:model}
     model::M
@@ -172,7 +174,7 @@ _like(_, v) = v
 
 Predicted state and `F = ∂x_pred/∂x`. The physics part goes through
 [`value_and_jacobian`](@ref) (cheap, static-array friendly); the residual network goes
-through [`nn_value_and_jacobian`](@ref) (hand-written rrule for Dense chains, Lux nested
+through [`nn_value_and_jacobian`](@ref) (hand-written rrule for Dense chains, a generic rrule for other Lux layers
 AD otherwise). With `x::SVector{N}` the results are `SVector`/`SMatrix`.
 """
 function transition_and_jacobian(m::HybridTransition, x, u, ps, st)
