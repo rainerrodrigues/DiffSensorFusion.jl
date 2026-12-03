@@ -30,7 +30,35 @@ function ekf_step(x, P, u, z, f::DEKF, θ, st, Q, R)
         return (; x = xu, P = Pu, x_pred, P_pred, y, S)
     end
     up = update_step(x_pred, P_pred, z, f.observation, θ.h, st.h, R)
-    return (; x = up.x, P = up.P, x_pred, P_pred, y = up.y, S = up.S)
+    return _with_prediction(up, x_pred, P_pred)
+end
+
+# Function barrier: `up` is one of two concrete NamedTuples (reading present or missing).
+# Building the result inside a call keeps each return type concrete; building it inline
+# gives a NamedTuple with Union fields, which Julia 1.10 can't infer and heap-allocates.
+_with_prediction(up, x_pred, P_pred) = (; x = up.x, P = up.P, x_pred, P_pred, y = up.y, S = up.S)
+
+# Hot path for the loss: one step returning (x, P, nll) with concrete types whether or not
+# readings are missing, so the loss loop stays type-stable (and allocation-free when static).
+function _loss_step(x, P, u, z, f::DEKF, θ, st, Q, R)
+    x_pred, P_pred = predict_step(x, P, u, f, θ, st, Q)
+    if is_multisensor(f)
+        names = sensor_names(f)
+        obs, ps, sts = values(f.observation), map(k -> getproperty(θ.h, k), names), values(st.h)
+        return _update_nll(x_pred, P_pred, obs, values(z), ps, sts, values(R))
+    end
+    up = update_step(x_pred, P_pred, z, f.observation, θ.h, st.h, R)
+    return up.x, up.P, _nll_or_zero(up)
+end
+
+_nll_or_zero(up) = up.y === nothing ? zero(eltype(up.x)) : innovation_nll(up.y, up.S)
+
+_update_nll(x, P, ::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple{}, ::Tuple{}) = (x, P, zero(eltype(x)))
+function _update_nll(x, P, obs::Tuple, zs::Tuple, ps::Tuple, sts::Tuple, Rs::Tuple)
+    up = update_step(x, P, first(zs), first(obs), first(ps), first(sts), first(Rs))
+    xr, Pr, nll = _update_nll(up.x, up.P, Base.tail(obs), Base.tail(zs), Base.tail(ps),
+                              Base.tail(sts), Base.tail(Rs))
+    return xr, Pr, _nll_or_zero(up) + nll
 end
 
 """
@@ -143,15 +171,20 @@ end
 
 function _filter_loss(f::DEKF, θ, st, traj, Z, nd, md, cd, mse_weight, nll_weight)
     Q0, R0 = noise_covariances(f, θ)
-    Q, R = _cm(nd, nd, Q0), _conv_R(md, R0)
-    x, P = _cv(nd, traj.x0), _cm(nd, nd, traj.P0)
+    # Function barrier: the loop below is compiled for the concrete types of Q, R, x and P
+    # (Julia 1.10 can't infer noise_covariances' result, which would otherwise make every
+    # step dynamically dispatched and heap-allocating).
+    return _filter_loop(f, θ, st, traj, Z, md, cd, nd, _cm(nd, nd, Q0), _conv_R(md, R0),
+                        _cv(nd, traj.x0), _cm(nd, nd, traj.P0), mse_weight, nll_weight)
+end
+
+function _filter_loop(f::DEKF, θ, st, traj, Z, md, cd, nd, Q, R, x, P, mse_weight, nll_weight)
     total = zero(eltype(θ))
     T = nsteps(traj)
     for k in 1:T
-        out = ekf_step(x, P, _cv(cd, traj.U[k]), _meas_at(md, Z, k), f, θ, st, Q, R)
-        x, P = out.x, out.P
+        x, P, nll = _loss_step(x, P, _cv(cd, traj.U[k]), _meas_at(md, Z, k), f, θ, st, Q, R)
         if nll_weight != 0          # missing readings contribute no likelihood term
-            total += nll_weight * _step_nll(out.y, out.S)
+            total += nll_weight * nll
         end
         if mse_weight != 0
             total += mse_weight * sum(abs2, x - _cv(nd, traj.X[k]))
@@ -175,8 +208,11 @@ end
 
 function _run_filter(f::DEKF, θ, st, traj, Z, nd, md, cd)
     Q0, R0 = noise_covariances(f, θ)
-    Q, R = _cm(nd, nd, Q0), _conv_R(md, R0)
-    x, P = _cv(nd, traj.x0), _cm(nd, nd, traj.P0)
+    return _run_loop(f, θ, st, traj, Z, md, cd, _cm(nd, nd, Q0), _conv_R(md, R0),
+                     _cv(nd, traj.x0), _cm(nd, nd, traj.P0))   # function barrier, as above
+end
+
+function _run_loop(f::DEKF, θ, st, traj, Z, md, cd, Q, R, x, P)
     X̂, P̂, Ys, Ss = Vector{Float64}[], Matrix{Float64}[], Any[], Any[]
     for k in 1:nsteps(traj)
         out = ekf_step(x, P, _cv(cd, traj.U[k]), _meas_at(md, Z, k), f, θ, st, Q, R)

@@ -190,8 +190,10 @@ using Zygote, ForwardDiff
         # physics-only static filter is allocation-light
         phys = DEKF(HybridTransition(double_integrator, 4, 2, dt; nn = nothing), HybridObservation(range_bearing, 4, 2))
         θp, stp = init_params(Xoshiro(0), phys)
-        filter_loss(phys, θp, stp, tr)
-        @test (@allocated filter_loss(phys, θp, stp, tr)) < 20_000
+        # the static loop allocates nothing per step: total allocations don't grow with T
+        alloc(T) = (t = simulate(Xoshiro(1); T, dt); filter_loss(phys, θp, stp, t);
+                    minimum(@allocated(filter_loss(phys, θp, stp, t)) for _ in 1:3))
+        @test alloc(240) - alloc(15) < 100 * (240 - 15)      # < 100 bytes per extra step
     end
 
     @testset "angle-wrapped innovations" begin
