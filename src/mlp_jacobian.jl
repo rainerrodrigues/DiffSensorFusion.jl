@@ -29,7 +29,8 @@ const _FAST_ACTS = Union{typeof(identity), typeof(tanh), typeof(NNlib.tanh_fast)
 
 `true` if `nn` is a Lux `Chain` of biased `Dense` layers with activations among
 `identity, tanh, tanh_fast, sigmoid, sigmoid_fast, relu, softplus`. Such networks use
-the hand-written [`mlp_value_and_jacobian`](@ref) rrule; others fall back to Lux nested AD.
+the hand-written [`mlp_value_and_jacobian`](@ref) rrule; others use the generic
+[`lux_nn_value_and_jacobian`](@ref) rrule.
 """
 fast_jacobian_supported(::Any) = false
 function fast_jacobian_supported(c::Chain)
@@ -104,7 +105,8 @@ end
 
 Value of the network on `[x; u]` (or on `x` when `u === nothing`) and its Jacobian w.r.t.
 `x`, both as heap arrays. Uses the fast hand-written rrule when
-[`fast_jacobian_supported`](@ref)`(nn)`, otherwise Lux's nested AD.
+[`fast_jacobian_supported`](@ref)`(nn)`, otherwise the generic
+[`lux_nn_value_and_jacobian`](@ref), which works for any Lux layer.
 """
 function nn_value_and_jacobian(nn, x, u, ps, st)
     fast_jacobian_supported(nn) || return lux_nn_value_and_jacobian(nn, x, u, ps, st)
@@ -116,10 +118,64 @@ function nn_value_and_jacobian(nn, x, u, ps, st)
     return mlp_value_and_jacobian(acts, Ws, bs, h0, length(x))
 end
 
-"""Generic fallback: Lux's nested AD on a `StatefulLuxLayer` (any Lux layer)."""
+"""
+    lux_nn_value_and_jacobian(nn, x, u, ps, st) -> (y, J)
+
+Generic fallback for any Lux layer: the value on `[x; u]` (or `x`) and the Jacobian w.r.t.
+`x`, computed with ForwardDiff. Its hand-written rrule gives gradients w.r.t. `x` and the
+parameters `ps` for both outputs:
+
+- value: an ordinary Zygote pullback, `(∂y/∂x)ᵀȳ` and `(∂y/∂ps)ᵀȳ`;
+- Jacobian: `∇⟨J̄, J⟩ = Σⱼ ∂/∂xⱼ ∇(J̄[:, j]ᵀ y)`, one forward-over-reverse pass (ForwardDiff
+  over a Zygote gradient) per input dimension `j`.
+
+It never relies on Lux's or Zygote's own rules for `ForwardDiff.jacobian` (which conflict in
+Zygote 0.7.22), and `u` is treated as data.
+"""
 function lux_nn_value_and_jacobian(nn, x, u, ps, st)
+    g = _layer_fn(nn, u, st)
     xv = dense(x)
+    return g(xv, ps), ForwardDiff.jacobian(z -> g(z, ps), xv)
+end
+
+# (z, ps) -> network output on [z; u] (or z), as a plain function of its inputs
+function _layer_fn(nn, u, st)
     layer = u === nothing ? nn : BoundControl(nn, dense(u))
-    sm = StatefulLuxLayer{true}(layer, ps, st)
-    return sm(xv), ForwardDiff.jacobian(sm, xv)
+    return (z, p) -> first(layer(z, p, st))
+end
+
+function ChainRulesCore.rrule(::typeof(lux_nn_value_and_jacobian), nn, x::AbstractVector, u, ps, st)
+    g = _layer_fn(nn, u, st)
+    xv = Vector{Float64}(dense(x))
+    y, J = lux_nn_value_and_jacobian(nn, x, u, ps, st)
+    projx = ProjectTo(x)
+    n = length(xv)
+    function lux_nn_value_and_jacobian_pullback(Δ)
+        ȳ, J̄ = unthunk(Δ)
+        x̄ = zeros(n)
+        p̄ = zero(ps)
+        if !(ȳ isa AbstractZero)
+            _, back = Zygote.pullback(g, xv, ps)
+            gx, gp = back(collect(unthunk(ȳ)))
+            gx === nothing || (x̄ .+= gx)
+            gp === nothing || (p̄ .+= gp)
+        end
+        if !(J̄ isa AbstractZero)
+            J̄m = Matrix(unthunk(J̄))
+            for j in 1:n
+                any(!iszero, view(J̄m, :, j)) || continue
+                w = J̄m[:, j]
+                # ∂/∂ε of the gradient of wᵀ y at x + ε eⱼ (forward over reverse)
+                d = ForwardDiff.derivative(0.0) do ε
+                    z = xv .+ ε .* ((1:n) .== j)
+                    gz, gp = Zygote.gradient((zz, pp) -> dot(w, g(zz, pp)), z, ps)
+                    vcat(gz === nothing ? zero(z) : collect(gz), gp === nothing ? zeros(eltype(z), length(ps)) : collect(gp))
+                end
+                x̄ .+= view(d, 1:n)
+                p̄ .+= view(d, (n + 1):length(d))
+            end
+        end
+        return (NoTangent(), NoTangent(), projx(x̄), NoTangent(), p̄, NoTangent())
+    end
+    return (y, J), lux_nn_value_and_jacobian_pullback
 end

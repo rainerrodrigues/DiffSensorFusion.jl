@@ -34,9 +34,11 @@ Q, R = noise_covariances(model, θ)
   `Chain` of biased `Dense` layers (activations `identity`, `tanh`, `sigmoid`, `relu`, `softplus`,
   or their `_fast` variants), `mlp_value_and_jacobian` carries the input-Jacobian forward
   alongside the activations. Its hand-written `rrule` backpropagates through both in a single
-  reverse sweep. Any other Lux layer falls back to `ForwardDiff.jacobian` on a
-  `StatefulLuxLayer`, which Lux rewrites into forward-over-reverse (`fast_jacobian_supported(nn)`
-  tells you which path a network takes). Taking `ForwardDiff.jacobian` of a plain closure that captures the
+  reverse sweep. Any other Lux layer (other activations, no-bias layers, skip connections,
+  ...) uses `lux_nn_value_and_jacobian`, whose own `rrule` differentiates through the
+  Jacobian with one forward-over-reverse pass per state dimension.
+  `fast_jacobian_supported(nn)` tells you which path a network takes. Neither path depends on
+  Lux's or Zygote's rules for `ForwardDiff.jacobian`, which conflict as of Zygote 0.7.22. Taking `ForwardDiff.jacobian` of a plain closure that captures the
   network weights would **silently drop** the gradient that reaches them through `F`. The tests
   check that gradient against ForwardDiff.
 - **StaticArrays.** `filter_loss(...; static = true)` (the default) and `run_filter` run the
