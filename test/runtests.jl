@@ -7,7 +7,9 @@ using Zygote, ForwardDiff
 
 @testset "DiffSensorFusion" begin
     @testset "Aqua (package quality)" begin
-        Aqua.test_all(DiffSensorFusion)
+        # The CI minimum-versions job moves test-only deps (Aqua included) into [deps] to
+        # resolve their minimums; Aqua then reports itself as stale. It can't be a real one.
+        Aqua.test_all(DiffSensorFusion; stale_deps = (ignore = [:Aqua],))
     end
 
     @testset "covariance parameterisation" begin
