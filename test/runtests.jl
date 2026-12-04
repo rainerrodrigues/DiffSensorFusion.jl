@@ -1,4 +1,6 @@
 using DiffSensorFusion
+# internals used by the tests (not exported)
+using DiffSensorFusion: invsoftplus, n_tril, vec_to_spd, vec_to_diag_spd, spd_to_vec, build_cov, cov_dim, init_cov_vec, static_vec, static_mat, dense, value_and_jacobian, value_and_jacobian_p, transition_and_jacobian, nn_value_and_jacobian, lux_nn_value_and_jacobian, filter_state_at, random_window
 using Aqua
 using Test, Random, LinearAlgebra, Lux, StaticArrays, NNlib, ComponentArrays
 using Zygote, ForwardDiff
