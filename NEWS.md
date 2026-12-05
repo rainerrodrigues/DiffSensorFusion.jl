@@ -40,3 +40,5 @@
 ### Infrastructure
 - CI on Julia LTS and latest (Linux, macOS, Windows), a weekly scheduled run, a
   minimum-dependency-versions job, Aqua.jl checks, CompatHelper and Dependabot.
+- MIT license, TagBot release workflow, and a newly generated package UUID
+  (`1124617b-a116-4d7c-b92c-90300adeda24`) ahead of registration.
