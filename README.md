@@ -274,6 +274,21 @@ From `julia --project=. examples/benchmark.jl` (state dim 4, T = 200 steps, 1 th
 
 The training example went from 3 min 41 s to 1 min 9 s with identical results.
 
+**Startup latency.** A precompile workload (`src/precompile.jl`, PrecompileTools.jl) runs a tiny
+hybrid, grey-box and two-sensor problem through the loss, its gradient, `run_filter` and a
+training step while the package precompiles, so most of that compiled code is cached. Time from
+`using DiffSensorFusion` until training is running, in a fresh session:
+
+| Model | Before | After |
+|---|---|---|
+| Hybrid residual network (package functions) | 36.4 s | 10.8 s |
+| Grey-box with your own physics function | 34.0 s | 11.3 s |
+| Two-sensor fusion with your own functions | 46.7 s | 15.0 s |
+
+The first gradient alone dropped from 23–33 s to 4–8 s. Code specialised on your own physics
+and sensor functions still compiles on first use, which is the remaining few seconds. The cost
+moves to package precompilation (about 68 s instead of 3 s), which runs once per install or update.
+
 **Training with threads.** Batch gradients run in parallel. For the grey-box model with
 batches of 8 windows, 60 iterations took 7.66 s on 1 thread and 1.80 s on 8 threads (4.3×),
 with identical parameters and losses. Start Julia with `-t auto` for training.

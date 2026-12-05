@@ -40,6 +40,7 @@ include("ekf.jl")
 include("train.jl")
 include("consistency.jl")
 include("synthetic.jl")
+include("precompile.jl")
 
 # Public API. Internals (covariance parameterisation helpers, static-array conversions, the
 # Jacobian rrules, training internals) are not exported but stay reachable as
