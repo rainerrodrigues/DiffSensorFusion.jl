@@ -33,6 +33,9 @@
 - **Input validation:** `validate_trajectory`.
 - **Performance:** StaticArrays filter path; hand-written Jacobian rules for physics, Dense
   networks and any other Lux layer; type-stable, allocation-free loop on Julia 1.10 and newer.
+- **Startup latency:** a precompile workload cuts the time until training is running in a fresh
+  session by about two thirds (e.g. 34 s to 11 s for a grey-box model with your own physics
+  function). Package precompilation takes about 68 s instead of 3 s.
 
 ### Infrastructure
 - CI on Julia LTS and latest (Linux, macOS, Windows), a weekly scheduled run, a
