@@ -7,6 +7,18 @@ in Julia. Known kinematics are augmented with learnable Lux residual networks. T
 covariances `Q` and `R` are learned through a Cholesky parameterisation, and the whole
 filter is trained end to end with Zygote.
 
+## Installation
+
+Requires Julia 1.10 or newer. Until the package is registered, install it from GitHub:
+
+```julia
+using Pkg
+Pkg.add(url = "https://github.com/rainerrodrigues/DiffSensorFusion.jl")
+```
+
+Once it's registered in Julia's General registry, `] add DiffSensorFusion` works too. The first
+install precompiles for about a minute; that's what makes new sessions start quickly.
+
 ## Quick start
 
 ```julia
@@ -298,10 +310,26 @@ its Zygote gradient takes 53 ms and allocates about 161 KiB per step. That overh
 Zygote recording each operation, not from the 4×4 arithmetic. A hand-written adjoint for the
 filter step is the next big speed and memory win (see Roadmap).
 
+## Releasing
+
+1. Bump `version` in `Project.toml` and add an entry to `NEWS.md`. The version follows semantic
+   versioning: while it's 0.x, increase the minor version for a breaking change.
+2. Merge to `main` with CI green.
+3. Comment `@JuliaRegistrator register` on that commit on GitHub. The registry's checks run
+   automatically. A new package waits three days before merging; later versions merge sooner.
+4. Once the registry merges it, the TagBot workflow (`.github/workflows/TagBot.yml`) creates the
+   matching git tag and GitHub release.
+
+The repository has to be public for the General registry to fetch it.
+
 ## Roadmap
 
 - Hand-written adjoint for the EKF step (cut Zygote overhead and per-step memory)
-- Hand-written Jacobian rules for more layer types (e.g. `gelu`, no-bias `Dense`)
+- Single-sweep Jacobian rules for more layer types (others use the generic per-dimension rule)
 - Differentiable UKF (sigma points + `cholesky` pullback, no nested AD)
 - Continuous–discrete EKF with `OrdinaryDiffEq` + `SciMLSensitivity` for asynchronous sensors
 - Benchmark the linear case against `DifferenceEquations.jl`; Enzyme backend
+
+## License
+
+MIT; see [LICENSE](LICENSE).

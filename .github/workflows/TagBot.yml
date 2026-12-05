@@ -1,0 +1,22 @@
+name: TagBot
+
+# After a new version is registered in Julia's General registry, the registry's bot comments
+# on this repo; TagBot then creates the matching git tag and GitHub release.
+on:
+  issue_comment:
+    types:
+      - created
+  workflow_dispatch:
+
+permissions:
+  contents: write   # create tags and releases
+  issues: read
+
+jobs:
+  TagBot:
+    if: github.event_name == 'workflow_dispatch' || github.actor == 'JuliaTagBot'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: JuliaRegistries/TagBot@682b46547e8bf5a1052e35b8ef8b457cb1449339 # v1.26.2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
